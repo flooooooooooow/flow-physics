@@ -1,0 +1,90 @@
+# The JSON reader builds the model its file describes.
+#
+# tests/softbody/data/soft_frame.json has four nodes with option rows, five beams of four kinds
+# and two triangles. The test checks counts, node positions and masses, the beam kinds, rest
+# lengths, spring and damping values, the yield and break properties, the triangle flags, and
+# that a missing file, a bad id and a syntax error return the documented codes. Run from the
+# repository root.
+
+import softbody.sbworld { sbInit, sbShutdown, sbNodeCount, sbBeamCount, sbTriCount, sbPosX, sbPosY, sbPosZ, sbMassArr, sbNodeFlags, sbBeamKindArr, sbBeamRest, sbBeamK, sbTriFlags, sbNodeGroup, SB_FIXED, SB_COLLIDER, sbFinalize, sbBeamBroken }
+import softbody.sbload { sbLoadJson }
+
+extern {
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fputs(s: string, f: ptr<void>) -> i32
+    function fclose(f: ptr<void>) -> i32
+    function printf(fmt: string, ...) -> i32
+}
+
+function near(a: f64, b: f64) -> bool {
+    let d: f64 = a - b
+    if d < 0.0 {
+        return 0.0 - d < 1.0e-9
+    }
+    return d < 1.0e-9
+}
+
+function writeFile(path: string, text: string) -> void {
+    let f: ptr<void> = fopen(path, "wb")
+    let a: i32 = fputs(text, f)
+    let b: i32 = fclose(f)
+}
+
+function main() -> i32 {
+    let mut ok: bool = true
+    sbInit(16, 16, 16, 1)
+    let rc: i32 = sbLoadJson("tests/softbody/data/soft_frame.json", 3, 10.0, 0.0, 0.0)
+    printf("loader: code %d, %d nodes, %d beams, %d triangles\n", rc, sbNodeCount(), sbBeamCount(), sbTriCount())
+    if rc != 0 or sbNodeCount() != 4 or sbBeamCount() != 5 or sbTriCount() != 2 {
+        ok = false
+    }
+    if ok {
+        if not near(sbPosX()[1], 11.0) or not near(sbPosZ()[3], 0.5) or not near(sbPosY()[2], 1.0) {
+            ok = false
+        }
+        if not near(sbMassArr()[0], 2.0) or not near(sbMassArr()[3], 1.5) {
+            ok = false
+        }
+        let fl: ptr<i32> = sbNodeFlags()
+        if (fl[1] & SB_FIXED) != 0 or (fl[2] & SB_FIXED) == 0 or (fl[0] & SB_FIXED) != 0 or (fl[3] & SB_FIXED) != 0 or (fl[0] & SB_COLLIDER) == 0 {
+            ok = false
+        }
+        if sbNodeGroup()[0] != 3 {
+            ok = false
+        }
+        let kd: ptr<i32> = sbBeamKindArr()
+        if kd[0] != 0 or kd[1] != 0 or kd[2] != 1 or kd[3] != 2 or kd[4] != 3 {
+            ok = false
+        }
+        if not near(sbBeamRest()[0], 1.0) or not near(sbBeamK()[0], 50000.0) or not near(sbBeamK()[3], 50000.0) {
+            ok = false
+        }
+        let tf: ptr<i32> = sbTriFlags()
+        if tf[0] != 1 or tf[1] != 2 {
+            ok = false
+        }
+        printf("loader: beam kinds %d %d %d %d %d, triangle flags %d %d\n", kd[0], kd[1], kd[2], kd[3], kd[4], tf[0], tf[1])
+    }
+    # error codes
+    sbShutdown()
+    sbInit(16, 16, 16, 1)
+    let missing: i32 = sbLoadJson("tests/softbody/data/does_not_exist.json", 0, 0.0, 0.0, 0.0)
+    writeFile("build/soft_loader_badid.json", "{\"nodes\": [[\"a\", 0, 0, 0]], \"beams\": [[\"a\", \"zz\"]]}")
+    sbShutdown()
+    sbInit(16, 16, 16, 1)
+    let badId: i32 = sbLoadJson("build/soft_loader_badid.json", 0, 0.0, 0.0, 0.0)
+    writeFile("build/soft_loader_syntax.json", "{\"nodes\": [[\"a\", 0, 0 0]]}")
+    sbShutdown()
+    sbInit(16, 16, 16, 1)
+    let syntax: i32 = sbLoadJson("build/soft_loader_syntax.json", 0, 0.0, 0.0, 0.0)
+    printf("loader: missing file %d, unknown id %d, syntax error %d\n", missing, badId, syntax)
+    if missing != -1 or badId != -4 or syntax != -2 {
+        ok = false
+    }
+    if ok {
+        println("PASS soft_loader")
+        return 0
+    }
+    println("FAIL soft_loader")
+    return 1
+}

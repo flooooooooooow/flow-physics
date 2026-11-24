@@ -1,0 +1,166 @@
+# Suspension checks tied to Herbie, and the tire ring.
+import structure.struct_fem { struct_pi, struct_f64s, struct_check_rel, struct_check_range, struct_check, struct_finish, struct_line, struct_num, struct_abs, StructModel, struct_model_new, struct_add_node, struct_add_truss, struct_add_frame, struct_fix, struct_fix_all, struct_load, struct_solve_static, struct_axial_forces, struct_buckling, struct_fix_planar_xy }
+import structure.struct_models { struct_wishbone_forces, struct_endurance_limit, struct_cycles_to_failure, struct_susp_area, struct_susp_inertia, struct_ring_radial_stiffness, struct_ring_fe_stiffness }
+import herbie.structures { axialStress, eulerBucklingLoad, yieldSafetyFactor, goodmanUtilization, minersDamageStep }
+import herbie.truss { TrussElement2D, truss2DAxialForce }
+
+function main() -> i32 {
+    struct_line("== Three-bar wishbone: member forces against a direct 3 x 3 equilibrium solve")
+    let pa: ptr<f64> = struct_f64s(9)
+    pa[0] = 0.15
+    pa[1] = 0.20
+    pa[2] = 0.10
+    pa[3] = -0.15
+    pa[4] = 0.20
+    pa[5] = 0.10
+    pa[6] = 0.0
+    pa[7] = 0.25
+    pa[8] = 0.45
+    let pb: ptr<f64> = struct_f64s(3)
+    pb[0] = 0.0
+    pb[1] = 0.55
+    pb[2] = 0.12
+    let fb: ptr<f64> = struct_f64s(3)
+    fb[0] = 1500.0
+    fb[1] = 4000.0
+    fb[2] = 6000.0
+    let n: ptr<f64> = struct_f64s(3)
+    let d: f64 = 0.016
+    let t: f64 = 0.0015
+    let a: f64 = struct_susp_area(d, t)
+    struct_wishbone_forces(pa, pb, fb, 205.0e9, a, n)
+    # Direct solve: sum over bars of N_k u_k + F = 0, u_k the unit vector from the joint toward the pickup
+    # (a tension pulls the joint toward the pickup).
+    let u: ptr<f64> = struct_f64s(9)
+    for k in 0 to 3 {
+        let dx: f64 = pa[3 * k] - pb[0]
+        let dy: f64 = pa[3 * k + 1] - pb[1]
+        let dz: f64 = pa[3 * k + 2] - pb[2]
+        let l: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+        u[3 * k] = dx / l
+        u[3 * k + 1] = dy / l
+        u[3 * k + 2] = dz / l
+    }
+    # solve U^T N = -F by Cramer's rule, U rows are u_k
+    let c0: f64 = u[0] * (u[4] * u[8] - u[5] * u[7]) - u[1] * (u[3] * u[8] - u[5] * u[6]) + u[2] * (u[3] * u[7] - u[4] * u[6])
+    let mut sol: ptr<f64> = struct_f64s(3)
+    for r in 0 to 3 {
+        # replace column r of the matrix whose columns are u_k with -F
+        let m: ptr<f64> = struct_f64s(9)
+        for k in 0 to 3 {
+            for i in 0 to 3 {
+                m[i * 3 + k] = u[3 * k + i]
+            }
+        }
+        for i in 0 to 3 {
+            m[i * 3 + r] = -fb[i]
+        }
+        let dr: f64 = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+        sol[r] = dr / c0
+    }
+    struct_check_rel("front leg force", n[0], sol[0], 1.0e-8)
+    struct_check_rel("rear leg force", n[1], sol[1], 1.0e-8)
+    struct_check_rel("push rod force", n[2], sol[2], 1.0e-8)
+
+    struct_line("== Stress, buckling, safety factor with Herbie")
+    let sig: f64 = axialStress(n[2], a)
+    struct_check_rel("axial stress equals force over area", sig, n[2] / a, 1.0e-12)
+    let lrod: f64 = sqrt(pa[6] * pa[6] + (pa[7] - pb[1]) * (pa[7] - pb[1]) + (pa[8] - pb[2]) * (pa[8] - pb[2]))
+    let ii: f64 = struct_susp_inertia(d, t)
+    let pcr_h: f64 = eulerBucklingLoad(205.0e9, ii, 1.0, lrod)
+    # the same pin-ended bar by the geometric stiffness eigenproblem
+    let nel: i32 = 8
+    let bm: StructModel = struct_model_new(nel + 2, nel + 2, 1)
+    for k in 0 to (nel + 1) {
+        struct_add_node(bm, lrod * (k as f64) / (nel as f64), 0.0, 0.0)
+    }
+    let aa: f64 = a
+    for k in 0 to nel {
+        struct_add_frame(bm, k, k + 1, 205.0e9, 80.0e9, aa, ii, ii, 2.0 * ii, 7850.0, 0.0, 0.0, 1.0, 0, 0.5)
+    }
+    struct_fix(bm, 0, 0)
+    struct_fix(bm, 0, 1)
+    struct_fix(bm, 0, 2)
+    struct_fix(bm, 0, 3)
+    struct_fix(bm, nel, 1)
+    struct_fix(bm, nel, 2)
+    let nref: ptr<f64> = struct_f64s(nel)
+    for k in 0 to nel {
+        nref[k] = -1.0
+    }
+    let lam: ptr<f64> = struct_f64s(2)
+    let phi: ptr<f64> = struct_f64s(2 * (nel + 1) * 6)
+    struct_buckling(bm, nref, 1, lam, phi)
+    struct_check_rel("pin-ended push rod buckling load: beam eigenproblem vs herbie.eulerBucklingLoad", lam[0], pcr_h, 0.2)
+    struct_num("push rod force (N), negative is compression", n[2])
+    struct_num("push rod buckling load (N)", pcr_h)
+    struct_num("buckling margin (load factor)", pcr_h / struct_abs(n[2]))
+    struct_num("yield safety factor of the rod, 450 MPa yield", yieldSafetyFactor(450.0e6, struct_abs(sig)))
+
+    struct_line("== Herbie 2D truss element: axial force from the beam solver displacements")
+    let tm: StructModel = struct_model_new(3, 3, 1)
+    let n0: i32 = struct_add_node(tm, 0.0, 0.0, 0.0)
+    let n1: i32 = struct_add_node(tm, 2.0, 0.0, 0.0)
+    let n2: i32 = struct_add_node(tm, 1.0, 1.0, 0.0)
+    struct_add_truss(tm, n0, n1, 200.0e9, 5.0e-4, 7850.0)
+    let e02: i32 = struct_add_truss(tm, n0, n2, 200.0e9, 5.0e-4, 7850.0)
+    struct_add_truss(tm, n1, n2, 200.0e9, 5.0e-4, 7850.0)
+    struct_fix(tm, n0, 0)
+    struct_fix(tm, n0, 1)
+    struct_fix(tm, n0, 2)
+    struct_fix(tm, n1, 1)
+    struct_fix(tm, n1, 2)
+    struct_fix(tm, n2, 2)
+    struct_load(tm, n2, 1, -10000.0)
+    struct_solve_static(tm)
+    let nf: ptr<f64> = struct_f64s(3)
+    struct_axial_forces(tm, nf)
+    let he: TrussElement2D = TrussElement2D { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0, crossSectionArea: 5.0e-4, youngModulus: 200.0e9 }
+    let nh: f64 = truss2DAxialForce(he, tm.u[6 * n0], tm.u[6 * n0 + 1], tm.u[6 * n2], tm.u[6 * n2 + 1])
+    struct_check_rel("member force: beam solver vs herbie.truss", nf[e02], nh, 1.0e-9)
+
+    struct_line("== Fatigue (Shigley chapter 6) for a 4130 normalised link, Su = 670 MPa")
+    let su: f64 = 670.0e6
+    let se: f64 = struct_endurance_limit(su)
+    struct_num("endurance limit (MPa)", se / 1.0e6)
+    struct_check_range("endurance limit is below Se' = 0.5 Su", se / 1.0e6, 100.0, 335.0)
+    struct_check_rel("S-N line passes through (1e6 cycles, Se)", struct_cycles_to_failure(se * 1.0000001, 0.0, su, se), 1.0e6, 2.0)
+    struct_check_rel("S-N line passes through (1e3 cycles, 0.9 Su)", struct_cycles_to_failure(0.9 * su, 0.0, su, se), 1.0e3, 1.0e-6)
+    struct_check("infinite life below the endurance limit", struct_cycles_to_failure(0.9 * se, 0.0, su, se) > 1.0e11)
+    struct_check("mean tension shortens the life", struct_cycles_to_failure(1.2 * se, 100.0e6, su, se) < struct_cycles_to_failure(1.2 * se, 0.0, su, se))
+    # push rod load spectrum: three blocks of cyclic compression-tension about a mean
+    let sa1: f64 = 0.5 * 80.0e6
+    let nfail1: f64 = struct_cycles_to_failure(1.6 * se, 20.0e6, su, se)
+    let nfail2: f64 = struct_cycles_to_failure(2.2 * se, 20.0e6, su, se)
+    let mut dmg: f64 = 0.0
+    dmg = minersDamageStep(dmg, 2.0e4, nfail1)
+    dmg = minersDamageStep(dmg, 2.0e3, nfail2)
+    struct_num("Miner damage after the two blocks", dmg)
+    struct_check_rel("damage is the sum of the block fractions", dmg, 2.0e4 / nfail1 + 2.0e3 / nfail2, 1.0e-12)
+    struct_num("Goodman utilisation of block 1", goodmanUtilization(1.6 * se, 20.0e6, se, su))
+
+    struct_line("== Tire carcass ring on an elastic foundation: finite element ring against the series formula")
+    let ei: f64 = 40.0
+    let r: f64 = 0.3
+    let kf: f64 = 2.0e5
+    let ks: f64 = struct_ring_radial_stiffness(ei, r, kf, 2000)
+    struct_num("series K_r (N/m)", ks)
+    let mut nseg: i32 = 36
+    let mut prev: f64 = 1.0
+    while nseg <= 144 {
+        let kfe: f64 = struct_ring_fe_stiffness(ei, r, kf, nseg)
+        let err: f64 = struct_abs(kfe - ks) / ks
+        struct_num("  segments", nseg as f64)
+        struct_num("  FE K_r (N/m)", kfe)
+        struct_num("  relative difference", err)
+        if nseg > 36 {
+            struct_check("  difference shrinks with refinement", err < prev)
+        }
+        prev = err
+        nseg = nseg * 2
+    }
+    struct_check_range("144 segments agree with the series to 1 percent", prev, 0.0, 0.01)
+    struct_check("stiffer foundation gives a stiffer ring", struct_ring_radial_stiffness(ei, r, 2.0 * kf, 2000) > ks)
+    struct_check("stiffer carcass gives a stiffer ring", struct_ring_radial_stiffness(2.0 * ei, r, kf, 2000) > ks)
+    return struct_finish()
+}

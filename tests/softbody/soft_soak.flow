@@ -1,0 +1,118 @@
+# Stability soak: the sedan at rest for 60 s, then driven off a kerb.
+#
+# Part 1. The default sedan settles for 1.5 s with velocity damping, then rests for 60 s with no
+# damping on flat ground. The test requires that the centre of mass drifts less than 2 cm in x
+# and z and 5 mm in y between t = 5 s and t = 60 s, that the largest node speed at the end is
+# below 0.05 m/s, and that the kinetic energy at the end is below 50 J.
+#
+# Part 2. The car rolls at 5 m/s off a raised platform whose top is 0.15 m above the ground,
+# a kerb drop (the edge is 0.65 m ahead of the nose, so the front wheels leave the platform first).
+# The test requires that no node exceeds 30 m/s at any step, that no coordinate is
+# not-a-number, that no beam breaks, and that the car is back below 0.5 m/s 6 s after the drop.
+
+import softbody.sbworld { sbShutdown, sbStep, sbNodeCount, sbPosX, sbPosY, sbPosZ, sbVelX, sbVelY, sbVelZ, sbMassArr, sbKineticEnergy, sbAddBox, sbSetGroupVelocity, sbSetPlane, sbSetVelocityDamping, sbBrokenCount, sbStartLeapfrog, sbTime, sbSetGravity }
+import softbody.sbcar { sbCarDefaults, SbCarParams }
+import softbody.sbcrash { sbCrashBuild, sbCrashSettle }
+
+extern {
+    function sqrt(x: f64) -> f64
+    function printf(fmt: string, ...) -> i32
+}
+
+function com(out: ptr<f64>) -> void {
+    let n: i32 = sbNodeCount()
+    let mut m: f64 = 0.0
+    let mut x: f64 = 0.0
+    let mut y: f64 = 0.0
+    let mut z: f64 = 0.0
+    for i in 0 to n {
+        m = m + sbMassArr()[i]
+        x = x + sbMassArr()[i] * sbPosX()[i]
+        y = y + sbMassArr()[i] * sbPosY()[i]
+        z = z + sbMassArr()[i] * sbPosZ()[i]
+    }
+    out[0] = x / m
+    out[1] = y / m
+    out[2] = z / m
+}
+
+function maxSpeed() -> f64 {
+    let mut vmax: f64 = 0.0
+    for i in 0 to sbNodeCount() {
+        let v: f64 = sqrt(sbVelX()[i] * sbVelX()[i] + sbVelY()[i] * sbVelY()[i] + sbVelZ()[i] * sbVelZ()[i])
+        if v > vmax {
+            vmax = v
+        }
+    }
+    return vmax
+}
+
+function main() -> i32 {
+    let mut ok: bool = true
+    let c: ptr<f64> = calloc(8, 8) as ptr<f64>
+    let c5: ptr<f64> = calloc(8, 8) as ptr<f64>
+    let p: ptr<SbCarParams> = sbCarDefaults()
+    let nn: i32 = sbCrashBuild(p, 1)
+    let v0: f64 = sbCrashSettle(1.5, 3.0)
+    let steps: i32 = 120000
+    let mut worst: f64 = 0.0
+    for s in 0 to steps {
+        sbStep()
+        if s == 9999 {
+            com(c5)
+        }
+        if s % 4000 == 0 {
+            let v: f64 = maxSpeed()
+            if v > worst {
+                worst = v
+            }
+        }
+    }
+    com(c)
+    let vend: f64 = maxSpeed()
+    let ke: f64 = sbKineticEnergy()
+    printf("soak: %.0f s at rest, drift between 5 s and 60 s: x %.5f m, y %.5f m, z %.5f m; max speed at the end %.5f m/s; kinetic energy %.3f J\n", 60.0, c[0] - c5[0], c[1] - c5[1], c[2] - c5[2], vend, ke)
+    let dx: f64 = c[0] - c5[0]
+    let dy: f64 = c[1] - c5[1]
+    let dz: f64 = c[2] - c5[2]
+    if dx > 0.02 or dx < -0.02 or dz > 0.02 or dz < -0.02 or dy > 0.005 or dy < -0.005 or vend > 0.05 or ke > 50.0 {
+        ok = false
+    }
+    # kerb drop: a platform under the car, ground 0.15 m lower
+    sbShutdown()
+    let nn2: i32 = sbCrashBuild(p, 1)
+    sbSetPlane(0.0, 1.0, 0.0, 0.0 - 0.15, 0.8)
+    let pf: i32 = sbAddBox(-30.0, -0.15, -4.0, 2.9, 0.0, 4.0, 0.8)
+    let v1: f64 = sbCrashSettle(1.5, 3.0)
+    sbSetGroupVelocity(0, 5.0, 0.0, 0.0)
+    let mut vmax: f64 = 0.0
+    let mut bad: bool = false
+    for s in 0 to 16000 {
+        sbStep()
+        if s % 20 == 0 {
+            let v: f64 = maxSpeed()
+            if v > vmax {
+                vmax = v
+            }
+            if sbPosX()[0] != sbPosX()[0] or sbPosY()[0] != sbPosY()[0] {
+                bad = true
+            }
+        }
+    }
+    let vfin: f64 = maxSpeed()
+    com(c)
+    printf("kerb: 0.15 m drop at 5 m/s: largest node speed %.2f m/s, speed after 8 s %.4f m/s, centre of mass height %.4f m, broken beams %d, nan %d\n", vmax, vfin, c[1], sbBrokenCount(), bad as i32)
+    if vmax > 30.0 or bad or sbBrokenCount() > 0 or vfin > 0.5 {
+        ok = false
+    }
+    if ok {
+        println("PASS soft_soak")
+        return 0
+    }
+    println("FAIL soft_soak")
+    return 1
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}

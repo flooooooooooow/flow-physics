@@ -1,0 +1,303 @@
+# @module softbody.sbcrash
+# Frontal rigid-barrier crash driver for the procedural car.
+#
+# sbCrashRun builds a car, lets it settle on the ground, puts a rigid wall in front of it, gives
+# the car its speed and runs the impact. It records the mean longitudinal velocity of the cabin
+# floor nodes at every step, filters the acceleration with the SAE J211 channel class 60 filter
+# (a 4-pole phaseless Butterworth with a 100 Hz corner) and writes the numbers listed at
+# sbCrashRep. The energy terms are collected as well.
+
+import softbody.sbworld { sbInit, sbFinalize, sbStep, sbStartLeapfrog, sbSetGravity, sbSetStep, sbSetContact, sbSetPlane, sbAddBox, sbSetGroupVelocity, sbNodeCount, sbPosX, sbPosY, sbPosZ, sbVelX, sbVelY, sbVelZ, sbMassArr, sbSetVelocityDamping, sbKineticEnergy, sbKineticEnergyCentered, sbGravityEnergy, sbElasticEnergy, sbPlasticEnergy, sbBeamDampingEnergy, sbContactDissipation, sbContactElastic, sbSetThreads, sbEnergyTracking, sbCheckStep, sbTime, sbShutdown, sbBrokenCount, sbMomentum, sbNowMs, sbBeamCount, sbBeamKindArr, sbPlasticStrain }
+import softbody.sbcar { sbCarDefaults, sbCarBuild, sbCarReport, SbCarParams }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function sqrt(x: f64) -> f64
+    function tan(x: f64) -> f64
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fclose(f: ptr<void>) -> i32
+    function fprintf(f: ptr<void>, fmt: string, ...) -> i32
+}
+
+let mut sbk_rep: ptr<f64> = null
+
+# Result values by index:
+#  0 impact speed (m/s)             1 peak filtered cabin floor deceleration (g)
+#  2 time of the peak after first contact (s)
+#  3 dynamic crush: travel of the cabin floor after first contact up to maximum crush (m)
+#  4 time from first contact to zero cabin velocity (s)
+#  5 time from first contact to last wall contact (s)
+#  6 residual crush: cabin floor travel after first contact at the end (m)
+#  7 rebound speed of the car centre of mass at the end (m/s, positive backward)
+#  8 mean deceleration from contact to zero velocity (g)
+#  9 initial kinetic energy (J)   10 kinetic at the end   11 beam elastic at the end
+# 12 plastic work   13 beam damping loss   14 contact loss (friction and damping)
+# 15 gravity potential change   16 contact elastic at the end   17 closure residual (J)
+# 18 broken beams   19 steps run   20 wall time of the impact phase (s)   21 sensor node count
+# 22 settle: largest node speed after settling (m/s)   23 peak unfiltered acceleration (g)
+# 24 initial gap to the wall (m)   25 nodes   26 beams   27 car mass
+# 28 energy closure residual averaged over the last 50 ms (J), total energy minus its initial value
+export function sbCrashRep(i: i32) -> f64 {
+    return sbk_rep[i]
+}
+
+# SAE J211 CFC filter, two passes (forward and backward), sample interval dt, class cfc.
+function sbkCfc(x: ptr<f64>, n: i32, dt: f64, cfc: f64) -> void {
+    let wd: f64 = 2.0 * 3.141592653589793 * cfc * 2.0775
+    let wa: f64 = tan(wd * dt / 2.0)
+    let r2: f64 = 1.4142135623730951
+    let den: f64 = 1.0 + r2 * wa + wa * wa
+    let a0: f64 = wa * wa / den
+    let a1: f64 = 2.0 * a0
+    let b1: f64 = (0.0 - 2.0) * (wa * wa - 1.0) / den
+    let b2: f64 = (0.0 - 1.0 + r2 * wa - wa * wa) / den
+    let y: ptr<f64> = calloc((n + 4) as i64, 8) as ptr<f64>
+    for pass in 0 to 2 {
+        for k in 0 to n {
+            let mut i: i32 = k
+            let mut i1: i32 = k - 1
+            let mut i2: i32 = k - 2
+            if pass == 1 {
+                i = n - 1 - k
+                i1 = i + 1
+                i2 = i + 2
+            }
+            let x0: f64 = x[i]
+            let mut x1: f64 = x0
+            let mut x2: f64 = x0
+            let mut y1: f64 = x0
+            let mut y2: f64 = x0
+            if k >= 1 {
+                x1 = x[i1]
+                y1 = y[i1]
+            }
+            if k >= 2 {
+                x2 = x[i2]
+                y2 = y[i2]
+            }
+            y[i] = a0 * x0 + a1 * x1 + a0 * x2 + b1 * y1 + b2 * y2
+        }
+        for k in 0 to n {
+            x[k] = y[k]
+        }
+    }
+    free(y as ptr<void>)
+}
+
+function sbkAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+# Builds the world and the car. Returns the number of nodes.
+export function sbCrashBuild(p: ptr<SbCarParams>, threads: i32) -> i32 {
+    sbInit(2600, 26000, 3000, threads)
+    sbSetGravity(0.0, -9.81, 0.0)
+    sbSetStep(0.0005)
+    sbSetContact(1.0e6, 0.3, 0.0)
+    sbSetPlane(0.0, 1.0, 0.0, 0.0, 0.8)
+    let rc: i32 = sbCarBuild(p, 0)
+    let crit: f64 = sbFinalize()
+    return sbNodeCount()
+}
+
+# Lets the car settle on its suspension with velocity damping. Returns the largest node speed.
+export function sbCrashSettle(seconds: f64, damp: f64) -> f64 {
+    sbSetVelocityDamping(damp)
+    sbStartLeapfrog()
+    let n: i32 = (seconds / 0.0005) as i32
+    for s in 0 to n {
+        sbStep()
+    }
+    sbSetVelocityDamping(0.0)
+    let mut vmax: f64 = 0.0
+    for i in 0 to sbNodeCount() {
+        let v: f64 = sqrt(sbVelX()[i] * sbVelX()[i] + sbVelY()[i] * sbVelY()[i] + sbVelZ()[i] * sbVelZ()[i])
+        if v > vmax {
+            vmax = v
+        }
+    }
+    return vmax
+}
+
+# Builds the car, settles it, puts a rigid wall 0.20 m ahead of the nose and gives the car its
+# speed. Returns the x position of the wall face. The first step is a leapfrog start. The
+# sensors of sbCrashRun are chosen from the settled geometry.
+export function sbCrashPrepare(p: ptr<SbCarParams>, speed: f64, threads: i32) -> f64 {
+    if sbk_rep == null {
+        sbk_rep = calloc(48, 8) as ptr<f64>
+    }
+    let nn: i32 = sbCrashBuild(p, threads)
+    sbk_rep[25] = nn as f64
+    sbk_rep[26] = sbBeamCount() as f64
+    sbk_rep[27] = sbCarReport(0)
+    sbk_rep[22] = sbCrashSettle(1.5, 3.0)
+    let first: i32 = sbCarReport(18) as i32
+    let nBody: i32 = sbCarReport(17) as i32
+    let mut noseX: f64 = -1.0e9
+    for q in 0 to nBody {
+        if sbPosX()[first + q] > noseX {
+            noseX = sbPosX()[first + q]
+        }
+    }
+    let gap: f64 = 0.20
+    let wallX: f64 = noseX + 0.03 + gap
+    let bx: i32 = sbAddBox(wallX, -1.0, -4.0, wallX + 2.0, 4.0, 4.0, 0.3)
+    sbk_rep[24] = gap
+    sbSetGroupVelocity(0, speed, 0.0, 0.0)
+    return wallX
+}
+
+# Full run: build, settle, impact. csv may be an empty string. Returns 0 on success.
+export function sbCrashRun(p: ptr<SbCarParams>, speed: f64, threads: i32, tEnd: f64, csv: string, writeCsv: bool) -> i32 {
+    let wallX: f64 = sbCrashPrepare(p, speed, threads)
+    let nn: i32 = sbNodeCount()
+    let first: i32 = sbCarReport(18) as i32
+    let nBody: i32 = sbCarReport(17) as i32
+    let sens: ptr<i32> = calloc(400, 4) as ptr<i32>
+    let mut ns: i32 = 0
+    for q in 0 to nBody {
+        let i: i32 = first + q
+        if sbPosY()[i] < 0.5 and sbPosX()[i] > -0.9 and sbPosX()[i] < 0.3 and sbkAbs(sbPosZ()[i]) < 0.5 {
+            if ns < 399 {
+                sens[ns] = i
+                ns = ns + 1
+            }
+        }
+    }
+    sbk_rep[21] = ns as f64
+    sbEnergyTracking(true)
+    sbk_rep[0] = speed
+    let ke0: f64 = sbKineticEnergy()
+    let pe0: f64 = sbGravityEnergy()
+    let ep0: f64 = sbPlasticEnergy()
+    let eel0: f64 = sbElasticEnergy()
+    let ed0: f64 = sbBeamDampingEnergy()
+    let ec0: f64 = sbContactDissipation()
+    let ece0: f64 = sbContactElastic()
+    sbStartLeapfrog()
+    sbk_rep[9] = ke0
+    let nsteps: i32 = (tEnd / 0.0005) as i32
+    let vf: ptr<f64> = calloc((nsteps + 4) as i64, 8) as ptr<f64>
+    let vc: ptr<f64> = calloc((nsteps + 4) as i64, 8) as ptr<f64>
+    let xf: ptr<f64> = calloc((nsteps + 4) as i64, 8) as ptr<f64>
+    let xn: ptr<f64> = calloc((nsteps + 4) as i64, 8) as ptr<f64>
+    let mass: f64 = sbCarReport(0)
+    let t0w: f64 = sbNowMs()
+    let mut tFirst: f64 = -1.0
+    let mut tLast: f64 = -1.0
+    let mut iFirst: i32 = -1
+    let mut etail: f64 = 0.0
+    for s in 0 to nsteps {
+        sbStep()
+        let mut sv: f64 = 0.0
+        let mut sx: f64 = 0.0
+        for q in 0 to ns {
+            sv = sv + sbVelX()[sens[q]]
+            sx = sx + sbPosX()[sens[q]]
+        }
+        vf[s] = sv / (ns as f64)
+        xf[s] = sx / (ns as f64)
+        let mut pm: f64 = 0.0
+        let mut nx: f64 = -1.0e9
+        for i in 0 to nn {
+            pm = pm + sbMassArr()[i] * sbVelX()[i]
+        }
+        for q in 0 to nBody {
+            if sbPosX()[first + q] > nx {
+                nx = sbPosX()[first + q]
+            }
+        }
+        vc[s] = pm / mass
+        xn[s] = nx
+        if s >= nsteps - 100 {
+            etail = etail + sbKineticEnergyCentered() + sbElasticEnergy() + sbPlasticEnergy() + sbBeamDampingEnergy() + sbContactDissipation() + sbGravityEnergy() + sbContactElastic()
+        }
+        if nx + 0.03 >= wallX {
+            if tFirst < 0.0 {
+                tFirst = sbTime()
+                iFirst = s
+            }
+            tLast = sbTime()
+        }
+    }
+    sbk_rep[20] = (sbNowMs() - t0w) / 1000.0
+    sbk_rep[19] = nsteps as f64
+    # acceleration of the cabin floor: central difference of the mean velocity, then CFC 60
+    let acc: ptr<f64> = calloc((nsteps + 4) as i64, 8) as ptr<f64>
+    for s in 1 to nsteps - 1 {
+        acc[s] = (vf[s + 1] - vf[s - 1]) / (2.0 * 0.0005)
+    }
+    acc[0] = acc[1]
+    acc[nsteps - 1] = acc[nsteps - 2]
+    let mut rawPeak: f64 = 0.0
+    for s in 0 to nsteps {
+        if sbkAbs(acc[s]) > rawPeak {
+            rawPeak = sbkAbs(acc[s])
+        }
+    }
+    sbkCfc(acc, nsteps, 0.0005, 60.0)
+    let mut peak: f64 = 0.0
+    let mut ipeak: i32 = 0
+    for s in 0 to nsteps {
+        if sbkAbs(acc[s]) > peak {
+            peak = sbkAbs(acc[s])
+            ipeak = s
+        }
+    }
+    sbk_rep[1] = peak / 9.81
+    sbk_rep[23] = rawPeak / 9.81
+    sbk_rep[2] = ((ipeak - iFirst) as f64) * 0.0005
+    # crush: travel of the cabin floor after first contact
+    let mut xmax: f64 = xf[iFirst]
+    let mut iStop: i32 = iFirst
+    let mut stopFound: bool = false
+    for s in iFirst to nsteps {
+        if xf[s] > xmax {
+            xmax = xf[s]
+        }
+        if not stopFound and vf[s] <= 0.0 {
+            stopFound = true
+            iStop = s
+        }
+    }
+    sbk_rep[3] = xmax - xf[iFirst]
+    sbk_rep[4] = ((iStop - iFirst) as f64) * 0.0005
+    sbk_rep[5] = tLast - tFirst
+    sbk_rep[6] = xf[nsteps - 1] - xf[iFirst]
+    sbk_rep[7] = 0.0 - vc[nsteps - 1]
+    sbk_rep[8] = speed / sbk_rep[4] / 9.81
+    # energy at the end
+    let ke1: f64 = sbKineticEnergyCentered()
+    sbk_rep[10] = ke1
+    sbk_rep[11] = sbElasticEnergy()
+    sbk_rep[12] = sbPlasticEnergy() - ep0
+    sbk_rep[13] = sbBeamDampingEnergy() - ed0
+    sbk_rep[14] = sbContactDissipation() - ec0
+    sbk_rep[15] = sbGravityEnergy() - pe0
+    sbk_rep[16] = sbContactElastic()
+    sbk_rep[17] = (ke0 + eel0 + ece0) - (ke1 + sbk_rep[11] + sbk_rep[12] + sbk_rep[13] + sbk_rep[14] + sbk_rep[15] + sbk_rep[16])
+    sbk_rep[18] = sbBrokenCount() as f64
+    sbk_rep[28] = etail / 100.0 - (ke0 + pe0 + ep0 + eel0 + ed0 + ec0 + ece0)
+    if writeCsv {
+        let f: ptr<void> = fopen(csv, "wb")
+        let a: i32 = fprintf(f, "t_ms,a_floor_g,v_floor,v_com,x_floor,x_nose\n")
+        let off: i32 = iFirst
+        for s in 0 to nsteps {
+            if s % 2 == 0 {
+                let b: i32 = fprintf(f, "%.3f,%.4f,%.4f,%.4f,%.5f,%.5f\n", ((s - off) as f64) * 0.5, acc[s] / 9.81, vf[s], vc[s], xf[s], xn[s])
+            }
+        }
+        let c: i32 = fclose(f)
+    }
+    free(sens as ptr<void>)
+    free(vf as ptr<void>)
+    free(vc as ptr<void>)
+    free(xf as ptr<void>)
+    free(xn as ptr<void>)
+    free(acc as ptr<void>)
+    return 0
+}

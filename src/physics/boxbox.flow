@@ -1,0 +1,266 @@
+# @module physics.boxbox
+# Box against box: separating axis test over 15 axes, then either face
+# clipping (face contact, up to four points) or a single edge-edge point.
+
+import physics.math.scalar { absf }
+import physics.math.vec3 { Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_madd, vec3_neg, vec3_length, vec3_normalize, vec3_zero, vec3_get }
+import physics.math.mat3 { Mat3, mat3_col0, mat3_col1, mat3_col2 }
+import physics.math.quat { quat_to_mat3 }
+import physics.math.transform { Transform }
+import physics.contact { ContactPoint, Manifold, PointBuf, contact_point, manifold_empty, manifold_one, pointbuf_new, pointbuf_add, manifold_from_points }
+
+struct Frame {
+    c0: Vec3,
+    c1: Vec3,
+    c2: Vec3
+}
+
+function frame_of(t: Transform) -> Frame {
+    let r: Mat3 = quat_to_mat3(t.rot)
+    return Frame { c0: mat3_col0(r), c1: mat3_col1(r), c2: mat3_col2(r) }
+}
+
+function frame_axis(f: Frame, i: i32) -> Vec3 {
+    if i == 0 {
+        return f.c0
+    }
+    if i == 1 {
+        return f.c1
+    }
+    return f.c2
+}
+
+function sgn(x: f64) -> f64 {
+    if x < 0.0 {
+        return -1.0
+    }
+    return 1.0
+}
+
+# Projected radius of a box (half extents h, axes f) onto unit axis l.
+function box_radius(h: Vec3, f: Frame, l: Vec3) -> f64 {
+    return h.x * absf(vec3_dot(f.c0, l)) + h.y * absf(vec3_dot(f.c1, l)) + h.z * absf(vec3_dot(f.c2, l))
+}
+
+# Overlap of the two boxes along unit axis l; negative when separated.
+function axis_overlap(ha: Vec3, fa: Frame, hb: Vec3, fb: Frame, t: Vec3, l: Vec3) -> f64 {
+    return box_radius(ha, fa, l) + box_radius(hb, fb, l) - absf(vec3_dot(t, l))
+}
+
+struct Poly {
+    n: i32,
+    p: array<Vec3, 8>,
+    id: array<i32, 8>
+}
+
+function poly_empty() -> Poly {
+    let z: Vec3 = vec3_zero()
+    return Poly { n: 0, p: [z, z, z, z, z, z, z, z], id: [0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+function poly_push(pl: ptr<Poly>, p: Vec3, id: i32) -> void {
+    if pl.n < 8 {
+        pl.p[pl.n] = p
+        pl.id[pl.n] = id
+        pl.n = pl.n + 1
+    }
+}
+
+# Sutherland-Hodgman against the half space dot(nrm, x) <= off. Vertices
+# within CLIP_EPS of the plane count as inside, so a vertex that lies on the
+# plane up to rounding is kept as it is instead of being traded for two
+# nearly identical points. That keeps the clipped polygon, and the feature
+# ids that come from it, the same from step to step for aligned boxes.
+function poly_clip(src: Poly, nrm: Vec3, off: f64, plane_id: i32) -> Poly {
+    let eps: f64 = 1.0e-7
+    let mut out: Poly = poly_empty()
+    if src.n == 0 {
+        return out
+    }
+    for i in 0 to src.n {
+        let j: i32 = (i + 1) % src.n
+        let a: Vec3 = src.p[i]
+        let b: Vec3 = src.p[j]
+        let da: f64 = vec3_dot(nrm, a) - off
+        let db: f64 = vec3_dot(nrm, b) - off
+        let in_a: bool = da <= eps
+        let in_b: bool = db <= eps
+        if in_a {
+            poly_push(&out, a, src.id[i])
+        }
+        if in_a != in_b and absf(da - db) > 1.0e-12 {
+            let t: f64 = da / (da - db)
+            let q: Vec3 = vec3_madd(a, vec3_sub(b, a), t)
+            let nid: i32 = (4 + ((plane_id * 31 + src.id[i]) * 37 + src.id[j])) % 997
+            poly_push(&out, q, nid)
+        }
+    }
+    return out
+}
+
+# Contact manifold for two boxes; normal points from A to B.
+export function collide_box_box(ha: Vec3, ta: Transform, hb: Vec3, tb: Transform) -> Manifold {
+    let fa: Frame = frame_of(ta)
+    let fb: Frame = frame_of(tb)
+    let t: Vec3 = vec3_sub(tb.pos, ta.pos)
+
+    let mut face_pen: f64 = 1.0e30
+    let mut face_idx: i32 = 0
+    for i in 0 to 6 {
+        let l: Vec3 = if i < 3 { frame_axis(fa, i) } else { frame_axis(fb, i - 3) }
+        let o: f64 = axis_overlap(ha, fa, hb, fb, t, l)
+        if o <= 0.0 {
+            return manifold_empty()
+        }
+        # Ties go to box A's faces, so two aligned boxes keep the same
+        # reference face from step to step and their contact features stay
+        # matched for warm starting.
+        let ranked: f64 = if i < 3 { o } else { o + 1.0e-4 }
+        if ranked < face_pen {
+            face_pen = ranked
+            face_idx = i
+        }
+    }
+    let mut edge_pen: f64 = 1.0e30
+    let mut edge_i: i32 = 0
+    let mut edge_j: i32 = 0
+    let mut edge_axis: Vec3 = vec3_zero()
+    for i in 0 to 3 {
+        for j in 0 to 3 {
+            let cr: Vec3 = vec3_cross(frame_axis(fa, i), frame_axis(fb, j))
+            let len: f64 = vec3_length(cr)
+            if len > 1.0e-6 {
+                let l: Vec3 = vec3_scale(cr, 1.0 / len)
+                let o: f64 = axis_overlap(ha, fa, hb, fb, t, l)
+                if o <= 0.0 {
+                    return manifold_empty()
+                }
+                if o < edge_pen {
+                    edge_pen = o
+                    edge_i = i
+                    edge_j = j
+                    edge_axis = l
+                }
+            }
+        }
+    }
+
+    if edge_pen < 0.95 * face_pen - 1.0e-5 {
+        return edge_contact(ha, fa, ta, hb, fb, tb, t, edge_axis, edge_i, edge_j, edge_pen)
+    }
+    return face_contact(ha, fa, ta, hb, fb, tb, t, face_idx)
+}
+
+function edge_contact(ha: Vec3, fa: Frame, ta: Transform, hb: Vec3, fb: Frame, tb: Transform, t: Vec3, axis: Vec3, i: i32, j: i32, pen: f64) -> Manifold {
+    let n: Vec3 = vec3_scale(axis, sgn(vec3_dot(t, axis)))
+    # Extreme edge of each box in the direction of the normal.
+    let mut pa: Vec3 = ta.pos
+    for k in 0 to 3 {
+        if k != i {
+            let e: Vec3 = frame_axis(fa, k)
+            pa = vec3_madd(pa, e, sgn(vec3_dot(e, n)) * vec3_get(ha, k))
+        }
+    }
+    let mut pb: Vec3 = tb.pos
+    for k in 0 to 3 {
+        if k != j {
+            let e: Vec3 = frame_axis(fb, k)
+            pb = vec3_madd(pb, e, -sgn(vec3_dot(e, n)) * vec3_get(hb, k))
+        }
+    }
+    let u: Vec3 = frame_axis(fa, i)
+    let v: Vec3 = frame_axis(fb, j)
+    let w0: Vec3 = vec3_sub(pa, pb)
+    let b: f64 = vec3_dot(u, v)
+    let d: f64 = vec3_dot(u, w0)
+    let e: f64 = vec3_dot(v, w0)
+    let denom: f64 = 1.0 - b * b
+    let s: f64 = (b * e - d) / denom
+    let tt: f64 = (e - b * d) / denom
+    let qa: Vec3 = vec3_madd(pa, u, s)
+    let qb: Vec3 = vec3_madd(pb, v, tt)
+    let pos: Vec3 = vec3_scale(vec3_add(qa, qb), 0.5)
+    return manifold_one(n, contact_point(pos, pen, 900000 + i * 3 + j))
+}
+
+function face_contact(ha: Vec3, fa: Frame, ta: Transform, hb: Vec3, fb: Frame, tb: Transform, t: Vec3, face_idx: i32) -> Manifold {
+    let ref_is_a: bool = face_idx < 3
+    let k: i32 = if ref_is_a { face_idx } else { face_idx - 3 }
+    let mut ref_c: Vec3 = ta.pos
+    let mut ref_h: Vec3 = ha
+    let mut ref_f: Frame = fa
+    let mut inc_c: Vec3 = tb.pos
+    let mut inc_h: Vec3 = hb
+    let mut inc_f: Frame = fb
+    if !ref_is_a {
+        ref_c = tb.pos
+        ref_h = hb
+        ref_f = fb
+        inc_c = ta.pos
+        inc_h = ha
+        inc_f = fa
+    }
+    let ek: Vec3 = frame_axis(ref_f, k)
+    # Outward normal of the reference face, toward the other box.
+    let mut n_ref: Vec3 = vec3_scale(ek, sgn(vec3_dot(t, ek)))
+    if !ref_is_a {
+        n_ref = vec3_scale(ek, -sgn(vec3_dot(t, ek)))
+    }
+    let n_ab: Vec3 = if ref_is_a { n_ref } else { vec3_neg(n_ref) }
+
+    # Incident face: the face of the other box most opposed to n_ref.
+    let mut m: i32 = 0
+    let mut mdot: f64 = 0.0
+    for i in 0 to 3 {
+        let dd: f64 = absf(vec3_dot(frame_axis(inc_f, i), n_ref))
+        if dd > mdot {
+            mdot = dd
+            m = i
+        }
+    }
+    let em: Vec3 = frame_axis(inc_f, m)
+    let sinc: f64 = -sgn(vec3_dot(em, n_ref))
+    let u_i: i32 = (m + 1) % 3
+    let v_i: i32 = (m + 2) % 3
+    let eu: Vec3 = frame_axis(inc_f, u_i)
+    let ev: Vec3 = frame_axis(inc_f, v_i)
+    let hu: f64 = vec3_get(inc_h, u_i)
+    let hv: f64 = vec3_get(inc_h, v_i)
+    let fc: Vec3 = vec3_madd(inc_c, em, sinc * vec3_get(inc_h, m))
+    let mut poly: Poly = poly_empty()
+    poly_push(&poly, vec3_add(vec3_madd(fc, eu, hu), vec3_scale(ev, hv)), 0)
+    poly_push(&poly, vec3_add(vec3_madd(fc, eu, -hu), vec3_scale(ev, hv)), 1)
+    poly_push(&poly, vec3_add(vec3_madd(fc, eu, -hu), vec3_scale(ev, -hv)), 2)
+    poly_push(&poly, vec3_add(vec3_madd(fc, eu, hu), vec3_scale(ev, -hv)), 3)
+
+    # Clip to the side planes of the reference face.
+    let p_i: i32 = (k + 1) % 3
+    let q_i: i32 = (k + 2) % 3
+    let ep: Vec3 = frame_axis(ref_f, p_i)
+    let eq: Vec3 = frame_axis(ref_f, q_i)
+    let cp: f64 = vec3_dot(ep, ref_c)
+    let cq: f64 = vec3_dot(eq, ref_c)
+    let hp: f64 = vec3_get(ref_h, p_i)
+    let hq: f64 = vec3_get(ref_h, q_i)
+    poly = poly_clip(poly, ep, cp + hp, 0)
+    poly = poly_clip(poly, vec3_neg(ep), -cp + hp, 1)
+    poly = poly_clip(poly, eq, cq + hq, 2)
+    poly = poly_clip(poly, vec3_neg(eq), -cq + hq, 3)
+
+    let ref_idx: i32 = if ref_is_a { k } else { 3 + k }
+    let inc_idx: i32 = if sinc > 0.0 { m } else { 3 + m }
+    let base: i32 = (ref_idx * 6 + inc_idx) * 1000
+    let href: f64 = vec3_get(ref_h, k)
+    let mut buf: PointBuf = pointbuf_new()
+    for i in 0 to poly.n {
+        let v: Vec3 = poly.p[i]
+        let s: f64 = vec3_dot(n_ref, vec3_sub(v, ref_c)) - href
+        if s <= 0.0 {
+            pointbuf_add(&buf, contact_point(vec3_madd(v, n_ref, -0.5 * s), -s, base + poly.id[i]))
+        }
+    }
+    if buf.n == 0 {
+        return manifold_empty()
+    }
+    return manifold_from_points(n_ab, buf)
+}

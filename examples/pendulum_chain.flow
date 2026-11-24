@@ -1,0 +1,68 @@
+# A chain of six bars joined by hinges, released from horizontal.
+#
+# Record: flow record examples/pendulum_chain.flow --frames 240 --gif docs/media/pendulum_chain.gif
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_add }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle, quat_rotate }
+import physics.shapes { shape_box, shape_sphere, shape_plane }
+import physics.world { World, world_new, world_step_frame, world_add_body, world_add_static, world_add_hinge_joint, world_set_material, world_pos, world_rot, world_kinetic_energy, world_potential_energy }
+import physics.viz { viz_init, viz_camera, viz_clear, viz_body, viz_floor, viz_finish, viz_sphere }
+
+const WIN_W: i32 = 480
+const WIN_H: i32 = 360
+const LINKS: i32 = 6
+
+function main() -> i32 {
+    if !viz_init(WIN_W, WIN_H, 45.0) {
+        return 1
+    }
+    let pi: f64 = 3.14159265358979323846
+    let mut w: World = world_new(32, 16)
+    w.sleeping_enabled = 0
+    let floor: i32 = world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), -1.0), vec3_zero(), quat_identity())
+    let anchor: i32 = world_add_static(&w, shape_sphere(0.12), vec3(0.0, 6.0, 0.0), quat_identity())
+    let mut ids: array<i32, 6> = [0, 0, 0, 0, 0, 0]
+    let mut prev: i32 = anchor
+    let lay: Quat = quat_from_axis_angle(vec3(0.0, 0.0, 1.0), pi / 2.0)
+    let len: f64 = 0.9
+    for i in 0 to LINKS {
+        let cx: f64 = len * 0.5 + len * (i as f64)
+        ids[i] = world_add_body(&w, shape_box(len * 0.5, 0.07, 0.07), vec3(cx, 6.0, 0.0), quat_identity(), 40.0)
+        world_set_material(&w, ids[i], 0.3, 0.2)
+        world_add_hinge_joint(&w, prev, ids[i], vec3(len * (i as f64), 6.0, 0.0), vec3(0.0, 0.0, 1.0))
+        prev = ids[i]
+    }
+
+    let g: Gfx = gfx_open(WIN_W, WIN_H, "PENDULUM CHAIN - flow-physics")
+    let mut frame: i32 = 0
+    let e0: f64 = world_kinetic_energy(&w) + world_potential_energy(&w)
+    while frame < 100000 {
+        if !gfx_frame_pump(g) {
+            break
+        }
+        world_step_frame(&w, 1.0 / 30.0, 16)
+        viz_camera(2.7, 4.0, 13.0, 2.7, 3.6, 0.0)
+        viz_clear(0.05, 0.07, 0.13, 0.17, 0.21, 0.30)
+        for i in 0 to LINKS {
+            let t: f32 = (i as f32) / ((LINKS - 1) as f32)
+            viz_body(&w, ids[i], 0.95 - 0.55 * t, 0.50 + 0.25 * t, 0.25 + 0.60 * t)
+            # Pin at the start of each link.
+            let p: Vec3 = vec3_add(world_pos(&w, ids[i]), quat_rotate(world_rot(&w, ids[i]), vec3(-len * 0.5, 0.0, 0.0)))
+            viz_sphere(p, quat_identity(), 0.14, 0.9, 0.9, 0.95)
+        }
+        viz_sphere(vec3(0.0, 6.0, 0.0), quat_identity(), 0.18, 0.95, 0.95, 1.0)
+        viz_floor(-1.0, 12.0, 12, 0.22, 0.26, 0.34, 0.30, 0.35, 0.46)
+        viz_finish(g)
+        gfx_draw_text(g, 8, 6, "PENDULUM CHAIN", 2, 240, 240, 246)
+        gfx_draw_text(g, 8, WIN_H - 18, "SIX BARS  SIX HINGES  ENERGY LOST J", 1, 160, 165, 180)
+        let e: f64 = world_kinetic_energy(&w) + world_potential_energy(&w)
+        gfx_draw_fixed(g, 236, WIN_H - 18, e0 - e, 2, 1, 130, 240, 160)
+        gfx_present(g)
+        frame = frame + 1
+    }
+    gfx_close(g)
+    return 0
+}

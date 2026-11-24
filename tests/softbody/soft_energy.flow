@@ -1,0 +1,76 @@
+# Energy accounting in an impact.
+#
+# A 6 x 4 x 4 lattice block (60 kg, 10 m/s, 3 kJ) hits a rigid wall in zero gravity. The ledger
+# is: initial kinetic energy = kinetic + beam elastic + plastic work + beam damping loss +
+# contact loss (friction and contact damper) + contact elastic, all at the end of the run. The
+# kinetic energy is the time-centred form 1/2 m v(t - dt/2) . v(t + dt/2) of the leapfrog
+# scheme. The dissipation of each damper is the damper force times the new velocity times the
+# step. Five cases are run. The terms are printed. The ledger must close within
+#   3 percent for the elastic case without dissipation (contact restitution 1, no beam damping),
+#   12 percent for the other cases.
+# The larger error with damping has a known cause. The dampers act on the velocity at the start
+# of the step (explicit), so a damper with c dt / m near 1 is integrated with an error of that
+# order. The crash test uses the same bookkeeping.
+
+import softbody.sbworld { sbInit, sbFinalize, sbStep, sbSetGravity, sbSetStep, sbSetContact, sbAddBox, sbSetGroupVelocity, sbBeamCount, sbBeamSetPlastic, sbElasticEnergy, sbPlasticEnergy, sbBeamDampingEnergy, sbContactDissipation, sbContactElastic, sbKineticEnergy, sbKineticEnergyCentered, sbEnergyTracking, sbStartLeapfrog }
+import softbody.sbshapes { sbsBlock }
+extern { function printf(fmt: string, ...) -> i32 }
+function run(plastic: bool, damp: f64, rest: f64) -> f64 {
+    sbInit(200, 3000, 400, 1)
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetStep(0.0005)
+    sbSetContact(1.0e6, rest, 0.0)
+    let first: i32 = sbsBlock(6, 4, 4, 0.2, 0.0, 0.0, 0.0, 60.0, 1.4e5, 0.7e5, damp, 0.03)
+    if plastic {
+        for b in 0 to sbBeamCount() {
+            sbBeamSetPlastic(b, 1500.0, 1000.0, 0.05, 0.15)
+        }
+    }
+    let wb: i32 = sbAddBox(1.1, -1.0, -1.0, 3.0, 2.0, 2.0, 0.3)
+    sbFinalize()
+    sbEnergyTracking(true)
+    sbSetGroupVelocity(0, 10.0, 0.0, 0.0)
+    let ke0: f64 = sbKineticEnergy()
+    sbStartLeapfrog()
+    for s in 0 to 3000 { sbStep() }
+    let ke: f64 = sbKineticEnergyCentered()
+    let el: f64 = sbElasticEnergy()
+    let pl: f64 = sbPlasticEnergy()
+    let bd: f64 = sbBeamDampingEnergy()
+    let cd: f64 = sbContactDissipation()
+    let ce: f64 = sbContactElastic()
+    let res: f64 = (ke0 - (ke + el + pl + bd + cd + ce)) / ke0
+    printf("energy: plastic %d damp %.1f rest %.1f: KE0 %.1f | KE %.1f elastic %.1f plastic %.1f beamdamp %.1f contactloss %.1f contactel %.1f | residual %.1f J (%.2f percent)\n", plastic as i32, damp, rest, ke0, ke, el, pl, bd, cd, ce, ke0 - (ke + el + pl + bd + cd + ce), 100.0 * res)
+    return res
+}
+function absf(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+function main() -> i32 {
+    let mut ok: bool = true
+    if absf(run(false, 0.0, 1.0)) > 0.03 {
+        ok = false
+    }
+    if absf(run(false, 5.0, 1.0)) > 0.12 {
+        ok = false
+    }
+    if absf(run(false, 0.0, 0.3)) > 0.12 {
+        ok = false
+    }
+    if absf(run(true, 0.0, 1.0)) > 0.12 {
+        ok = false
+    }
+    if absf(run(true, 5.0, 0.3)) > 0.12 {
+        ok = false
+    }
+    if ok {
+        println("PASS soft_energy")
+        return 0
+    }
+    println("FAIL soft_energy")
+    return 1
+}

@@ -1,0 +1,67 @@
+# Large-amplitude pendulum: the engine's hinge against the exact equation of
+# motion, theta'' = -k sin(theta), written with the dynamics DSL.
+#
+# The engine runs a bar hinged at its end. The reference is a `flow` block.
+# Its stepper is first order, so it is advanced with 400 substeps per engine
+# step; with 100 substeps the reference itself is off by 0.011 rad over 8 s.
+
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.scalar { maxf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero }
+import physics.math.mat3 { mat3_at }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle, quat_rotate }
+import physics.shapes { shape_box, shape_sphere, shape_mass_props, MassProps }
+import physics.world { World, world_new, world_step, world_add_body_mass, world_add_static, world_add_hinge_joint, world_pos }
+
+flow Pendulum {
+    state theta : f64 = 1.3962634015954636
+    state omega : f64 = 0.0
+    param k     : f64 = 14.7
+
+    theta evolves as omega
+    omega evolves as -k * sin(theta)
+}
+
+function main() -> i32 {
+    let g: f64 = 9.81
+    let m: f64 = 2.0
+    let mp: MassProps = shape_mass_props(shape_box(0.02, 0.5, 0.02), 1.0)
+    let izz: f64 = mat3_at(mp.inertia, 2, 2) * (m / mp.mass)
+    let k: f64 = m * g * 0.5 / (izz + m * 0.25)
+    tk_value("k = m g d / I", k)
+
+    let phi0: f64 = 80.0 * 3.14159265358979323846 / 180.0
+    let mut ref_sys: Pendulum = Pendulum_new()
+    ref_sys.theta = phi0
+    ref_sys.omega = 0.0
+    ref_sys.k = k
+
+    let mut w: World = world_new(4, 2)
+    w.sleeping_enabled = 0
+    let anchor: i32 = world_add_static(&w, shape_sphere(0.05), vec3_zero(), quat_identity())
+    let q: Quat = quat_from_axis_angle(vec3(0.0, 0.0, 1.0), phi0)
+    let bar: i32 = world_add_body_mass(&w, shape_box(0.02, 0.5, 0.02), quat_rotate(q, vec3(0.0, -0.5, 0.0)), q, m)
+    world_add_hinge_joint(&w, anchor, bar, vec3_zero(), vec3(0.0, 0.0, 1.0))
+
+    let dt: f64 = 1.0 / 240.0
+    let sub: i32 = 400
+    let mut worst: f64 = 0.0
+    for step in 0 to 1920 {
+        world_step(&w, dt)
+        for s in 0 to sub {
+            Pendulum_step(&ref_sys, dt / (sub as f64))
+        }
+        let p: Vec3 = world_pos(&w, bar)
+        let angle: f64 = atan2(p.x, -p.y)
+        worst = maxf(worst, absf(angle - ref_sys.theta))
+        if step % 480 == 479 {
+            tk_value("engine angle", angle)
+            tk_value("reference angle", ref_sys.theta)
+        }
+    }
+    tk_value("largest angle difference over 8 s", worst)
+    # An 80 degree swing has a period 18 percent longer than the small-angle
+    # value, so this also checks the nonlinearity.
+    tk_near("engine follows the nonlinear pendulum", worst, 0.0, 0.005)
+    return tk_finish()
+}

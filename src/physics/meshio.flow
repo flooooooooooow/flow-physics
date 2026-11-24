@@ -1,0 +1,618 @@
+# @module physics.meshio
+# Wavefront OBJ loader for the render3d mesh arrays. Reads v (with optional r g b vertex colours),
+# vn, f (v, v/vt, v//vn and v/vt/vn corners, any polygon size, fan triangulated), o and g groups,
+# usemtl and mtllib. Material colours come from the Kd line of the MTL file. Texture maps are not
+# used: render3d has no textures, so a model carries colour as vertex colours or as material Kd.
+#
+# The renderer draws one mesh of at most 16384 vertices and 24576 triangles per call. The loader cuts
+# the model into parts that stay under a vertex cap, at group boundaries and wherever a group is too
+# large. Each part has its own local vertex numbering. objDraw draws the parts one after another.
+#
+# Names carry an ob prefix.
+
+import "stdlib/io.flow"
+import "stdlib/render3d.flow"
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+}
+
+export struct ObjMesh {
+    ok: bool,
+    nverts: i32,
+    ntris: i32,
+    parts: i32,
+    pos: ptr<f32>,
+    nrm: ptr<f32>,
+    col: ptr<f32>,
+    idx: ptr<i32>,
+    vstart: ptr<i32>,
+    vcount: ptr<i32>,
+    tstart: ptr<i32>,
+    tcount: ptr<i32>,
+    minX: f32, minY: f32, minZ: f32,
+    maxX: f32, maxY: f32, maxZ: f32
+}
+
+# ---- Byte scanning ---------------------------------------------------------------------
+
+function obIsSpace(c: u8) -> bool {
+    return c == 32 or c == 9 or c == 13
+}
+
+function obSkipSpace(b: ptr<u8>, i: i32) -> i32 {
+    let mut k: i32 = i
+    while obIsSpace(b[k]) {
+        k = k + 1
+    }
+    return k
+}
+
+function obEol(b: ptr<u8>, i: i32) -> i32 {
+    let mut k: i32 = i
+    while b[k] != 10 and b[k] != 0 {
+        k = k + 1
+    }
+    return k
+}
+
+# Parse a decimal number at b[i]. The end position is stored through endOut[0].
+function obNumber(b: ptr<u8>, i: i32, endOut: ptr<i32>) -> f32 {
+    let mut k: i32 = i
+    let mut neg: bool = false
+    if b[k] == 45 {
+        neg = true
+        k = k + 1
+    } else {
+        if b[k] == 43 {
+            k = k + 1
+        }
+    }
+    let mut v: f64 = 0.0
+    while b[k] >= 48 and b[k] <= 57 {
+        v = v * 10.0 + ((b[k] - 48) as f64)
+        k = k + 1
+    }
+    if b[k] == 46 {
+        k = k + 1
+        let mut scale: f64 = 0.1
+        while b[k] >= 48 and b[k] <= 57 {
+            v = v + scale * ((b[k] - 48) as f64)
+            scale = scale * 0.1
+            k = k + 1
+        }
+    }
+    if b[k] == 101 or b[k] == 69 {
+        k = k + 1
+        let mut eneg: bool = false
+        if b[k] == 45 {
+            eneg = true
+            k = k + 1
+        } else {
+            if b[k] == 43 {
+                k = k + 1
+            }
+        }
+        let mut e: i32 = 0
+        while b[k] >= 48 and b[k] <= 57 {
+            e = e * 10 + ((b[k] - 48) as i32)
+            k = k + 1
+        }
+        let mut f: f64 = 1.0
+        for j in 0 to e {
+            f = f * 10.0
+        }
+        if eneg {
+            v = v / f
+        } else {
+            v = v * f
+        }
+    }
+    endOut[0] = k
+    if neg {
+        return (0.0 - v) as f32
+    }
+    return v as f32
+}
+
+# Parse an integer. Returns 0 and leaves the position unchanged when no digits are present.
+function obInt(b: ptr<u8>, i: i32, endOut: ptr<i32>) -> i32 {
+    let mut k: i32 = i
+    let mut neg: bool = false
+    if b[k] == 45 {
+        neg = true
+        k = k + 1
+    }
+    let mut v: i32 = 0
+    while b[k] >= 48 and b[k] <= 57 {
+        v = v * 10 + ((b[k] - 48) as i32)
+        k = k + 1
+    }
+    endOut[0] = k
+    if neg {
+        return 0 - v
+    }
+    return v
+}
+
+function obStartsWith(b: ptr<u8>, i: i32, s: string) -> bool {
+    let p: ptr<u8> = s as ptr<u8>
+    let mut k: i32 = 0
+    while p[k] != 0 {
+        if b[i + k] != p[k] {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+# ---- Material colours ------------------------------------------------------------------
+
+struct ObMats {
+    count: i32,
+    nameStart: ptr<i32>,
+    nameLen: ptr<i32>,
+    kd: ptr<f32>,
+    text: ptr<u8>
+}
+
+function obDirOf(path: string) -> i32 {
+    let p: ptr<u8> = path as ptr<u8>
+    let mut n: i32 = 0
+    let mut last: i32 = 0
+    while p[n] != 0 {
+        if p[n] == 47 {
+            last = n + 1
+        }
+        n = n + 1
+    }
+    return last
+}
+
+function obMatsLoad(objPath: string, obj: ptr<u8>, objLen: i32) -> ObMats {
+    let m: ObMats = ObMats {
+        count: 0, nameStart: malloc(256) as ptr<i32>, nameLen: malloc(256) as ptr<i32>,
+        kd: malloc(768) as ptr<f32>, text: null
+    }
+    let mut i: i32 = 0
+    while i < objLen {
+        let s: i32 = obSkipSpace(obj, i)
+        if obStartsWith(obj, s, "mtllib") {
+            let mut a: i32 = obSkipSpace(obj, s + 6)
+            let e: i32 = obEol(obj, a)
+            let mut z: i32 = e
+            while z > a and (obj[z - 1] == 13 or obj[z - 1] == 32) {
+                z = z - 1
+            }
+            let dirLen: i32 = obDirOf(objPath)
+            let full: ptr<u8> = malloc((dirLen + (z - a) + 1) as i64) as ptr<u8>
+            let op: ptr<u8> = objPath as ptr<u8>
+            for k in 0 to dirLen {
+                full[k] = op[k]
+            }
+            for k in 0 to (z - a) {
+                full[dirLen + k] = obj[a + k]
+            }
+            full[dirLen + (z - a)] = 0
+            let r: FileRead = io_read_file(full as string)
+            free(full as ptr<void>)
+            if r.ok {
+                let t: ptr<u8> = r.data as ptr<u8>
+                let mut cnt: i32 = 0
+                let mut j: i32 = 0
+                let endp: ptr<i32> = malloc(4) as ptr<i32>
+                while j < (r.len as i32) {
+                    let q: i32 = obSkipSpace(t, j)
+                    if obStartsWith(t, q, "newmtl") and cnt < 63 {
+                        let n0: i32 = obSkipSpace(t, q + 6)
+                        let n1: i32 = obEol(t, n0)
+                        let mut nz: i32 = n1
+                        while nz > n0 and (t[nz - 1] == 13 or t[nz - 1] == 32) {
+                            nz = nz - 1
+                        }
+                        m.nameStart[cnt] = n0
+                        m.nameLen[cnt] = nz - n0
+                        m.kd[cnt * 3] = 0.7
+                        m.kd[cnt * 3 + 1] = 0.7
+                        m.kd[cnt * 3 + 2] = 0.7
+                        cnt = cnt + 1
+                    }
+                    if obStartsWith(t, q, "Kd") and cnt > 0 {
+                        let mut a2: i32 = obSkipSpace(t, q + 2)
+                        let x: f32 = obNumber(t, a2, endp)
+                        a2 = obSkipSpace(t, endp[0])
+                        let y: f32 = obNumber(t, a2, endp)
+                        a2 = obSkipSpace(t, endp[0])
+                        let zz: f32 = obNumber(t, a2, endp)
+                        m.kd[(cnt - 1) * 3] = x
+                        m.kd[(cnt - 1) * 3 + 1] = y
+                        m.kd[(cnt - 1) * 3 + 2] = zz
+                    }
+                    j = obEol(t, j) + 1
+                }
+                free(endp as ptr<void>)
+                return ObMats { count: cnt, nameStart: m.nameStart, nameLen: m.nameLen, kd: m.kd, text: t }
+            }
+        }
+        i = obEol(obj, i) + 1
+    }
+    return m
+}
+
+# Material index for the name at obj[a .. a+len), or -1.
+function obMatFind(m: ObMats, obj: ptr<u8>, a: i32, len: i32) -> i32 {
+    for k in 0 to m.count {
+        if m.nameLen[k] == len {
+            let mut same: bool = true
+            for j in 0 to len {
+                if m.text[m.nameStart[k] + j] != obj[a + j] {
+                    same = false
+                }
+            }
+            if same {
+                return k
+            }
+        }
+    }
+    return -1
+}
+
+# ---- Loader ----------------------------------------------------------------------------
+
+# Load an OBJ file. capVerts is the largest part size, at most 16384 for render3d.
+export function objLoad(path: string, capVerts: i32) -> ObjMesh {
+    let empty: ObjMesh = ObjMesh {
+        ok: false, nverts: 0, ntris: 0, parts: 0, pos: null, nrm: null, col: null, idx: null,
+        vstart: null, vcount: null, tstart: null, tcount: null,
+        minX: 0.0, minY: 0.0, minZ: 0.0, maxX: 0.0, maxY: 0.0, maxZ: 0.0
+    }
+    let fr: FileRead = io_read_file(path)
+    if !fr.ok {
+        return empty
+    }
+    let b: ptr<u8> = fr.data as ptr<u8>
+    let len: i32 = fr.len as i32
+    # Pass 1: counts.
+    let mut nv: i32 = 0
+    let mut nn: i32 = 0
+    let mut nf: i32 = 0
+    let mut ncorner: i32 = 0
+    let mut i: i32 = 0
+    while i < len {
+        let s: i32 = obSkipSpace(b, i)
+        if b[s] == 118 and b[s + 1] == 32 {
+            nv = nv + 1
+        }
+        if b[s] == 118 and b[s + 1] == 110 {
+            nn = nn + 1
+        }
+        if b[s] == 102 and b[s + 1] == 32 {
+            nf = nf + 1
+            let e: i32 = obEol(b, s)
+            let mut k: i32 = s + 1
+            let mut c: i32 = 0
+            while k < e {
+                k = obSkipSpace(b, k)
+                if k >= e {
+                    break
+                }
+                c = c + 1
+                while k < e and !obIsSpace(b[k]) {
+                    k = k + 1
+                }
+            }
+            ncorner = ncorner + c
+        }
+        i = obEol(b, i) + 1
+    }
+    let mats: ObMats = obMatsLoad(path, b, len)
+    let gpos: ptr<f32> = malloc((nv * 3 * 4 + 16) as i64) as ptr<f32>
+    let gcol: ptr<f32> = malloc((nv * 3 * 4 + 16) as i64) as ptr<f32>
+    let ghas: ptr<u8> = malloc((nv + 1) as i64) as ptr<u8>
+    let gnrm: ptr<f32> = malloc((nn * 3 * 4 + 16) as i64) as ptr<f32>
+    let maxTris: i32 = ncorner
+    let opos: ptr<f32> = malloc((ncorner * 3 * 4 + 16) as i64) as ptr<f32>
+    let onrm: ptr<f32> = malloc((ncorner * 3 * 4 + 16) as i64) as ptr<f32>
+    let ocol: ptr<f32> = malloc((ncorner * 3 * 4 + 16) as i64) as ptr<f32>
+    let oidx: ptr<i32> = malloc((maxTris * 3 * 4 + 16) as i64) as ptr<i32>
+    let vstart: ptr<i32> = malloc(4096) as ptr<i32>
+    let vcount: ptr<i32> = malloc(4096) as ptr<i32>
+    let tstart: ptr<i32> = malloc(4096) as ptr<i32>
+    let tcount: ptr<i32> = malloc(4096) as ptr<i32>
+    # Corner hash: key (vertex index, normal index) to local vertex.
+    let hsize: i32 = 65536
+    let hkey: ptr<i64> = malloc((hsize * 8) as i64) as ptr<i64>
+    let hval: ptr<i32> = malloc((hsize * 4) as i64) as ptr<i32>
+    for k in 0 to hsize {
+        hkey[k] = -1
+    }
+    let endp: ptr<i32> = malloc(4) as ptr<i32>
+    let cornerV: ptr<i32> = malloc(4096) as ptr<i32>
+    let cornerN: ptr<i32> = malloc(4096) as ptr<i32>
+    let mut cv: i32 = 0
+    let mut cn: i32 = 0
+    let mut parts: i32 = 0
+    let mut outV: i32 = 0
+    let mut outT: i32 = 0
+    let mut partV0: i32 = 0
+    let mut partT0: i32 = 0
+    let mut curMat: i32 = -1
+    let mut started: bool = false
+    let mut minX: f32 = 1.0e30
+    let mut minY: f32 = 1.0e30
+    let mut minZ: f32 = 1.0e30
+    let mut maxX: f32 = -1.0e30
+    let mut maxY: f32 = -1.0e30
+    let mut maxZ: f32 = -1.0e30
+    i = 0
+    while i < len {
+        let s: i32 = obSkipSpace(b, i)
+        let c0: u8 = b[s]
+        let c1: u8 = b[s + 1]
+        if c0 == 118 and c1 == 32 {
+            let mut a: i32 = obSkipSpace(b, s + 2)
+            let x: f32 = obNumber(b, a, endp)
+            a = obSkipSpace(b, endp[0])
+            let y: f32 = obNumber(b, a, endp)
+            a = obSkipSpace(b, endp[0])
+            let z: f32 = obNumber(b, a, endp)
+            a = obSkipSpace(b, endp[0])
+            gpos[cv * 3] = x
+            gpos[cv * 3 + 1] = y
+            gpos[cv * 3 + 2] = z
+            ghas[cv] = 0
+            let e: i32 = obEol(b, s)
+            if a < e and ((b[a] >= 48 and b[a] <= 57) or b[a] == 45 or b[a] == 46) {
+                let r: f32 = obNumber(b, a, endp)
+                a = obSkipSpace(b, endp[0])
+                let g: f32 = obNumber(b, a, endp)
+                a = obSkipSpace(b, endp[0])
+                let bl: f32 = obNumber(b, a, endp)
+                gcol[cv * 3] = r
+                gcol[cv * 3 + 1] = g
+                gcol[cv * 3 + 2] = bl
+                ghas[cv] = 1
+            }
+            cv = cv + 1
+        }
+        if c0 == 118 and c1 == 110 {
+            let mut a: i32 = obSkipSpace(b, s + 3)
+            let x: f32 = obNumber(b, a, endp)
+            a = obSkipSpace(b, endp[0])
+            let y: f32 = obNumber(b, a, endp)
+            a = obSkipSpace(b, endp[0])
+            let z: f32 = obNumber(b, a, endp)
+            gnrm[cn * 3] = x
+            gnrm[cn * 3 + 1] = y
+            gnrm[cn * 3 + 2] = z
+            cn = cn + 1
+        }
+        if obStartsWith(b, s, "usemtl") {
+            let a: i32 = obSkipSpace(b, s + 6)
+            let e: i32 = obEol(b, a)
+            let mut z: i32 = e
+            while z > a and (b[z - 1] == 13 or b[z - 1] == 32) {
+                z = z - 1
+            }
+            curMat = obMatFind(mats, b, a, z - a)
+        }
+        let newGroup: bool = (c0 == 111 and c1 == 32) or (c0 == 103 and c1 == 32)
+        if newGroup and started and outT > partT0 {
+            # Close the current part.
+            vstart[parts] = partV0
+            vcount[parts] = outV - partV0
+            tstart[parts] = partT0
+            tcount[parts] = outT - partT0
+            parts = parts + 1
+            partV0 = outV
+            partT0 = outT
+            for k in 0 to hsize {
+                hkey[k] = -1
+            }
+        }
+        if c0 == 102 and c1 == 32 {
+            let e: i32 = obEol(b, s)
+            let mut k: i32 = s + 1
+            let mut nc: i32 = 0
+            while k < e and nc < 1000 {
+                k = obSkipSpace(b, k)
+                if k >= e {
+                    break
+                }
+                let vi: i32 = obInt(b, k, endp)
+                k = endp[0]
+                let mut ni: i32 = 0
+                if b[k] == 47 {
+                    k = k + 1
+                    if b[k] != 47 {
+                        obInt(b, k, endp)
+                        k = endp[0]
+                    }
+                    if b[k] == 47 {
+                        k = k + 1
+                        ni = obInt(b, k, endp)
+                        k = endp[0]
+                    }
+                }
+                while k < e and !obIsSpace(b[k]) {
+                    k = k + 1
+                }
+                let mut vv: i32 = vi - 1
+                if vi < 0 {
+                    vv = cv + vi
+                }
+                let mut nnx: i32 = ni - 1
+                if ni < 0 {
+                    nnx = cn + ni
+                }
+                if ni == 0 {
+                    nnx = -1
+                }
+                cornerV[nc] = vv
+                cornerN[nc] = nnx
+                nc = nc + 1
+            }
+            # Part size guard: a polygon needs room for its corners.
+            if outV - partV0 + nc > capVerts and outT > partT0 {
+                vstart[parts] = partV0
+                vcount[parts] = outV - partV0
+                tstart[parts] = partT0
+                tcount[parts] = outT - partT0
+                parts = parts + 1
+                partV0 = outV
+                partT0 = outT
+                for q in 0 to hsize {
+                    hkey[q] = -1
+                }
+            }
+            started = true
+            # Resolve corners to local vertices.
+            let tmp: ptr<i32> = malloc((nc * 4 + 4) as i64) as ptr<i32>
+            for q in 0 to nc {
+                let key: i64 = (cornerV[q] as i64) * 1048583 + ((cornerN[q] + 1) as i64)
+                let mut h: i32 = ((key * 40503) % (hsize as i64)) as i32
+                if h < 0 {
+                    h = 0 - h
+                }
+                let mut found: i32 = -1
+                while hkey[h] != -1 and found < 0 {
+                    if hkey[h] == key {
+                        found = hval[h]
+                    } else {
+                        h = h + 1
+                        if h >= hsize {
+                            h = 0
+                        }
+                    }
+                }
+                if found < 0 {
+                    found = outV - partV0
+                    hkey[h] = key
+                    hval[h] = found
+                    let o3: i32 = outV * 3
+                    let gv: i32 = cornerV[q]
+                    opos[o3] = gpos[gv * 3]
+                    opos[o3 + 1] = gpos[gv * 3 + 1]
+                    opos[o3 + 2] = gpos[gv * 3 + 2]
+                    if cornerN[q] >= 0 {
+                        onrm[o3] = gnrm[cornerN[q] * 3]
+                        onrm[o3 + 1] = gnrm[cornerN[q] * 3 + 1]
+                        onrm[o3 + 2] = gnrm[cornerN[q] * 3 + 2]
+                    } else {
+                        onrm[o3] = 0.0
+                        onrm[o3 + 1] = 0.0
+                        onrm[o3 + 2] = 0.0
+                    }
+                    if ghas[gv] == 1 {
+                        ocol[o3] = gcol[gv * 3]
+                        ocol[o3 + 1] = gcol[gv * 3 + 1]
+                        ocol[o3 + 2] = gcol[gv * 3 + 2]
+                    } else {
+                        if curMat >= 0 {
+                            ocol[o3] = mats.kd[curMat * 3]
+                            ocol[o3 + 1] = mats.kd[curMat * 3 + 1]
+                            ocol[o3 + 2] = mats.kd[curMat * 3 + 2]
+                        } else {
+                            ocol[o3] = 0.7
+                            ocol[o3 + 1] = 0.7
+                            ocol[o3 + 2] = 0.7
+                        }
+                    }
+                    if opos[o3] < minX { minX = opos[o3] }
+                    if opos[o3 + 1] < minY { minY = opos[o3 + 1] }
+                    if opos[o3 + 2] < minZ { minZ = opos[o3 + 2] }
+                    if opos[o3] > maxX { maxX = opos[o3] }
+                    if opos[o3 + 1] > maxY { maxY = opos[o3 + 1] }
+                    if opos[o3 + 2] > maxZ { maxZ = opos[o3 + 2] }
+                    outV = outV + 1
+                }
+                tmp[q] = found
+            }
+            for q in 1 to (nc - 1) {
+                oidx[outT * 3] = tmp[0]
+                oidx[outT * 3 + 1] = tmp[q]
+                oidx[outT * 3 + 2] = tmp[q + 1]
+                outT = outT + 1
+            }
+            free(tmp as ptr<void>)
+        }
+        i = obEol(b, i) + 1
+    }
+    if outT > partT0 {
+        vstart[parts] = partV0
+        vcount[parts] = outV - partV0
+        tstart[parts] = partT0
+        tcount[parts] = outT - partT0
+        parts = parts + 1
+    }
+    # Normals: where a corner had none, take the face normal of its first triangle.
+    for p in 0 to parts {
+        for t in 0 to tcount[p] {
+            let ti: i32 = (tstart[p] + t) * 3
+            let ia: i32 = (vstart[p] + oidx[ti]) * 3
+            let ib: i32 = (vstart[p] + oidx[ti + 1]) * 3
+            let ic: i32 = (vstart[p] + oidx[ti + 2]) * 3
+            let n: V3 = v3_face_normal(v3(opos[ia], opos[ia + 1], opos[ia + 2]),
+                                       v3(opos[ib], opos[ib + 1], opos[ib + 2]),
+                                       v3(opos[ic], opos[ic + 1], opos[ic + 2]))
+            for q in 0 to 3 {
+                let io: i32 = (vstart[p] + oidx[ti + q]) * 3
+                if onrm[io] == 0.0 and onrm[io + 1] == 0.0 and onrm[io + 2] == 0.0 {
+                    onrm[io] = n.x
+                    onrm[io + 1] = n.y
+                    onrm[io + 2] = n.z
+                }
+            }
+        }
+    }
+    free(gpos as ptr<void>)
+    free(gcol as ptr<void>)
+    free(ghas as ptr<void>)
+    free(gnrm as ptr<void>)
+    free(hkey as ptr<void>)
+    free(hval as ptr<void>)
+    free(endp as ptr<void>)
+    free(cornerV as ptr<void>)
+    free(cornerN as ptr<void>)
+    free(fr.data as ptr<void>)
+    return ObjMesh {
+        ok: true, nverts: outV, ntris: outT, parts: parts, pos: opos, nrm: onrm, col: ocol, idx: oidx,
+        vstart: vstart, vcount: vcount, tstart: tstart, tcount: tcount,
+        minX: minX, minY: minY, minZ: minZ, maxX: maxX, maxY: maxY, maxZ: maxZ
+    }
+}
+
+# ---- Drawing ---------------------------------------------------------------------------
+
+# Copy part p into the render3d mesh arrays. Returns the number of triangles accepted.
+export function objFillPart(m: ObjMesh, p: i32) -> i32 {
+    r3d_mesh_reset()
+    let v0: i32 = m.vstart[p]
+    for k in 0 to m.vcount[p] {
+        let o: i32 = (v0 + k) * 3
+        r3d_mesh_vertex(v3(m.pos[o], m.pos[o + 1], m.pos[o + 2]), v3(m.nrm[o], m.nrm[o + 1], m.nrm[o + 2]),
+                        v3(m.col[o], m.col[o + 1], m.col[o + 2]))
+    }
+    let t0: i32 = m.tstart[p]
+    let mut n: i32 = 0
+    for t in 0 to m.tcount[p] {
+        let o: i32 = (t0 + t) * 3
+        if r3d_mesh_tri(m.idx[o], m.idx[o + 1], m.idx[o + 2]) {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+# Draw every part with the same model matrix. Parts are submitted one by one because render3d holds
+# a single mesh. Returns the triangle count.
+export function objDraw(m: ObjMesh, model: &[f32], viewproj: &[f32], toLight: V3, mode: i32) -> i32 {
+    let mut total: i32 = 0
+    for p in 0 to m.parts {
+        total = total + objFillPart(m, p)
+        r3d_draw_mesh(model, viewproj, toLight, mode)
+    }
+    return total
+}

@@ -1,0 +1,199 @@
+import physics.testkit { tk_check, tk_near, tk_finish }
+import physics.testkit_geo { chk_normal, chk_count, chk_point, has_point, all_depths_equal }
+import physics.math.vec3 { Vec3, vec3, vec3_length, vec3_sub, vec3_dot }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle }
+import physics.math.transform { Transform, transform }
+import physics.shapes { Shape, shape_sphere, shape_box, shape_capsule, shape_plane, shape_heightfield, hf_set, hf_finalize }
+import physics.contact { Manifold }
+import physics.narrowphase { collide }
+
+function at(x: f64, y: f64, z: f64) -> Transform {
+    return transform(vec3(x, y, z), quat_identity())
+}
+
+function rot(x: f64, y: f64, z: f64, axis: Vec3, angle: f64) -> Transform {
+    return transform(vec3(x, y, z), quat_from_axis_angle(axis, angle))
+}
+
+function ground() -> Shape {
+    return shape_plane(vec3(0.0, 1.0, 0.0), 0.0)
+}
+
+function main() -> i32 {
+    let pi: f64 = 3.14159265358979323846
+    let tol: f64 = 1e-12
+
+    # ---- sphere sphere
+    let ss: Manifold = collide(shape_sphere(1.0), at(0.0, 0.0, 0.0), shape_sphere(0.5), at(1.2, 0.0, 0.0))
+    chk_count("sphere-sphere count", ss, 1)
+    chk_normal("sphere-sphere normal", ss, 1.0, 0.0, 0.0, tol)
+    chk_point("sphere-sphere point", ss, 0.85, 0.0, 0.0, 0.3, tol)
+    chk_count("sphere-sphere apart", collide(shape_sphere(1.0), at(0.0, 0.0, 0.0), shape_sphere(0.5), at(1.6, 0.0, 0.0)), 0)
+    let ssr: Manifold = collide(shape_sphere(0.5), at(1.2, 0.0, 0.0), shape_sphere(1.0), at(0.0, 0.0, 0.0))
+    chk_normal("sphere-sphere swapped normal", ssr, -1.0, 0.0, 0.0, tol)
+    chk_point("sphere-sphere swapped point", ssr, 0.85, 0.0, 0.0, 0.3, tol)
+
+    # ---- sphere plane
+    let sp: Manifold = collide(shape_sphere(0.5), at(0.0, 0.4, 0.0), ground(), at(0.0, 0.0, 0.0))
+    chk_count("sphere-plane count", sp, 1)
+    chk_normal("sphere-plane normal", sp, 0.0, -1.0, 0.0, tol)
+    chk_point("sphere-plane point", sp, 0.0, -0.05, 0.0, 0.1, tol)
+    chk_count("sphere-plane apart", collide(shape_sphere(0.5), at(0.0, 0.6, 0.0), ground(), at(0.0, 0.0, 0.0)), 0)
+    # Plane with offset, as a floor at y = 1 via the body transform.
+    let spo: Manifold = collide(ground(), at(0.0, 1.0, 0.0), shape_sphere(0.5), at(0.0, 1.3, 0.0))
+    chk_normal("plane-sphere normal (swapped)", spo, 0.0, 1.0, 0.0, tol)
+    chk_point("plane-sphere depth", spo, 0.0, 0.9, 0.0, 0.2, tol)
+    # Tilted plane: 30 degrees about z, normal (-sin30, cos30, 0).
+    let tilt: Transform = rot(0.0, 0.0, 0.0, vec3(0.0, 0.0, 1.0), pi / 6.0)
+    let nx: f64 = -0.5
+    let ny: f64 = sqrt(3.0) / 2.0
+    let stp: Manifold = collide(shape_sphere(0.5), at(0.4 * nx, 0.4 * ny, 0.0), ground(), tilt)
+    # Sphere centre at distance dot(n, c) from the plane through the origin.
+    let cdist: f64 = 0.4
+    tk_near("tilted plane depth", stp.pts[0].depth, 0.5 - cdist, tol)
+    chk_normal("tilted plane normal", stp, -nx, -ny, 0.0, tol)
+
+    # ---- sphere box
+    let h1: Shape = shape_box(1.0, 1.0, 1.0)
+    let sb: Manifold = collide(shape_sphere(0.5), at(1.3, 0.0, 0.0), h1, at(0.0, 0.0, 0.0))
+    chk_count("sphere-box face count", sb, 1)
+    chk_normal("sphere-box face normal", sb, -1.0, 0.0, 0.0, tol)
+    chk_point("sphere-box face point", sb, 0.9, 0.0, 0.0, 0.2, tol)
+    let sbc: Manifold = collide(shape_sphere(0.5), at(1.2, 1.2, 0.0), h1, at(0.0, 0.0, 0.0))
+    let cd: f64 = sqrt(0.08)
+    chk_normal("sphere-box corner normal", sbc, -sqrt(0.5), -sqrt(0.5), 0.0, tol)
+    tk_near("sphere-box corner depth", sbc.pts[0].depth, 0.5 - cd, tol)
+    let sbi: Manifold = collide(shape_sphere(0.3), at(0.9, 0.0, 0.0), h1, at(0.0, 0.0, 0.0))
+    chk_normal("sphere inside box normal", sbi, -1.0, 0.0, 0.0, tol)
+    tk_near("sphere inside box depth", sbi.pts[0].depth, 0.4, tol)
+    let sbr: Manifold = collide(shape_sphere(0.5), at(1.6, 0.0, 0.0), h1, rot(0.0, 0.0, 0.0, vec3(0.0, 0.0, 1.0), pi / 4.0))
+    chk_normal("sphere-box rotated normal", sbr, -1.0, 0.0, 0.0, 1e-9)
+    tk_near("sphere-box rotated depth", sbr.pts[0].depth, 0.5 - sqrt(2.0) * 0.1309 * 1.0 * 0.0 - (1.6 * sqrt(0.5) - 1.0) * sqrt(2.0), 1e-9)
+
+    # ---- sphere capsule (capsule along y, radius 0.3, half height 1)
+    let cap: Shape = shape_capsule(0.3, 1.0)
+    let sc: Manifold = collide(shape_sphere(0.5), at(0.7, 0.5, 0.0), cap, at(0.0, 0.0, 0.0))
+    chk_normal("sphere-capsule side normal", sc, -1.0, 0.0, 0.0, tol)
+    tk_near("sphere-capsule side depth", sc.pts[0].depth, 0.1, tol)
+    let sce: Manifold = collide(shape_sphere(0.5), at(0.0, 1.6, 0.0), cap, at(0.0, 0.0, 0.0))
+    chk_normal("sphere-capsule end normal", sce, 0.0, -1.0, 0.0, tol)
+    tk_near("sphere-capsule end depth", sce.pts[0].depth, 0.2, tol)
+
+    # ---- box plane
+    let b5: Shape = shape_box(0.5, 0.5, 0.5)
+    let bp: Manifold = collide(b5, at(0.0, 0.45, 0.0), ground(), at(0.0, 0.0, 0.0))
+    chk_count("box-plane face count", bp, 4)
+    chk_normal("box-plane normal", bp, 0.0, -1.0, 0.0, tol)
+    tk_check("box-plane depths", all_depths_equal(bp, 0.05, tol))
+    chk_point("box-plane corner", bp, -0.5, -0.025, -0.5, 0.05, tol)
+    chk_point("box-plane corner 2", bp, 0.5, -0.025, 0.5, 0.05, tol)
+    # Resting on an edge: rotate 45 degrees about z.
+    let bpe: Manifold = collide(b5, rot(0.0, sqrt(0.5) - 0.02, 0.0, vec3(0.0, 0.0, 1.0), pi / 4.0), ground(), at(0.0, 0.0, 0.0))
+    chk_count("box-plane edge count", bpe, 2)
+    tk_check("box-plane edge depth", all_depths_equal(bpe, 0.02, 1e-12))
+    # Corner down.
+    let q1: Quat = quat_from_axis_angle(vec3(0.0, 0.0, 1.0), pi / 4.0)
+    let bpc: Manifold = collide(b5, rot(0.0, 0.8, 0.0, vec3(1.0, 0.0, -1.0), 2.1862760354652841), ground(), at(0.0, 0.0, 0.0))
+    chk_count("box-plane corner count", bpc, 1)
+    tk_near("box-plane corner depth", bpc.pts[0].depth, sqrt(0.75) - 0.8, 1e-9)
+    chk_count("box-plane apart", collide(b5, at(0.0, 0.6, 0.0), ground(), at(0.0, 0.0, 0.0)), 0)
+
+    # ---- box box
+    let bb: Manifold = collide(b5, at(0.0, 0.0, 0.0), b5, at(0.9, 0.0, 0.0))
+    chk_count("box-box face count", bb, 4)
+    chk_normal("box-box normal", bb, 1.0, 0.0, 0.0, tol)
+    tk_check("box-box depths", all_depths_equal(bb, 0.1, 1e-12))
+    chk_point("box-box corner", bb, 0.45, 0.5, 0.5, 0.1, 1e-12)
+    chk_point("box-box corner 2", bb, 0.45, -0.5, -0.5, 0.1, 1e-12)
+    let bbo: Manifold = collide(b5, at(0.0, 0.0, 0.0), b5, at(0.9, 0.5, 0.0))
+    chk_count("box-box offset count", bbo, 4)
+    chk_point("box-box offset clipped", bbo, 0.45, 0.5, 0.5, 0.1, 1e-12)
+    chk_point("box-box offset clipped low", bbo, 0.45, 0.0, -0.5, 0.1, 1e-12)
+    let bbs: Manifold = collide(b5, at(0.0, 0.0, 0.0), b5, at(0.0, 0.9, 0.0))
+    chk_normal("box on box normal", bbs, 0.0, 1.0, 0.0, tol)
+    # Swapping the order flips the normal and keeps the points.
+    let bba: Manifold = collide(b5, at(0.9, 0.0, 0.0), b5, at(0.0, 0.0, 0.0))
+    chk_normal("box-box swapped normal", bba, -1.0, 0.0, 0.0, tol)
+    chk_count("box-box swapped count", bba, 4)
+    chk_count("box-box apart", collide(b5, at(0.0, 0.0, 0.0), b5, at(1.05, 0.0, 0.0)), 0)
+    # Diamond on a square: B rotated 45 degrees about y, resting on A.
+    let bbd: Manifold = collide(b5, at(0.0, 0.0, 0.0), b5, rot(0.0, 0.95, 0.0, vec3(0.0, 1.0, 0.0), pi / 4.0))
+    chk_count("diamond on box count", bbd, 4)
+    tk_check("diamond depths", all_depths_equal(bbd, 0.05, 1e-12))
+    chk_normal("diamond normal", bbd, 0.0, 1.0, 0.0, tol)
+    # Two crossed edges: A turned 45 degrees about z, B about x, B above A.
+    let h1b: Shape = shape_box(1.0, 1.0, 1.0)
+    let top: f64 = 2.0 * sqrt(2.0) - 0.1
+    let bbe: Manifold = collide(h1b, rot(0.0, 0.0, 0.0, vec3(0.0, 0.0, 1.0), pi / 4.0), h1b, rot(0.0, top, 0.0, vec3(1.0, 0.0, 0.0), pi / 4.0))
+    chk_count("edge-edge count", bbe, 1)
+    chk_normal("edge-edge normal", bbe, 0.0, 1.0, 0.0, 1e-9)
+    chk_point("edge-edge point", bbe, 0.0, sqrt(2.0) - 0.05, 0.0, 0.1, 1e-9)
+
+    # ---- capsule plane
+    let cpv: Manifold = collide(shape_capsule(0.5, 1.0), at(0.0, 1.4, 0.0), ground(), at(0.0, 0.0, 0.0))
+    chk_count("capsule standing on plane", cpv, 1)
+    tk_near("capsule standing depth", cpv.pts[0].depth, 0.1, tol)
+    chk_normal("capsule plane normal", cpv, 0.0, -1.0, 0.0, tol)
+    let lying: Transform = rot(0.0, 0.4, 0.0, vec3(0.0, 0.0, 1.0), pi / 2.0)
+    let cpl: Manifold = collide(shape_capsule(0.5, 1.0), lying, ground(), at(0.0, 0.0, 0.0))
+    chk_count("capsule lying on plane", cpl, 2)
+    tk_check("capsule lying depths", all_depths_equal(cpl, 0.1, 1e-12))
+    chk_point("capsule lying end", cpl, 1.0, -0.05, 0.0, 0.1, 1e-12)
+
+    # ---- capsule capsule
+    let cx: Manifold = collide(shape_capsule(0.3, 1.0), at(0.0, 0.0, 0.0), shape_capsule(0.3, 1.0), rot(0.0, 0.0, 0.5, vec3(0.0, 0.0, 1.0), pi / 2.0))
+    chk_count("capsule cross count", cx, 1)
+    chk_normal("capsule cross normal", cx, 0.0, 0.0, 1.0, 1e-9)
+    tk_near("capsule cross depth", cx.pts[0].depth, 0.1, 1e-9)
+    let cpar: Manifold = collide(shape_capsule(0.3, 1.0), at(0.0, 0.0, 0.0), shape_capsule(0.3, 1.0), at(0.5, 0.5, 0.0))
+    chk_count("capsule parallel count", cpar, 2)
+    chk_normal("capsule parallel normal", cpar, 1.0, 0.0, 0.0, 1e-9)
+    chk_point("capsule parallel end 1", cpar, 0.25 + 0.0, -0.5, 0.0, 0.1, 1e-9)
+    chk_point("capsule parallel end 2", cpar, 0.25, 1.0, 0.0, 0.1, 1e-9)
+
+    # ---- box capsule
+    let flat: Manifold = collide(h1b, at(0.0, 0.0, 0.0), shape_capsule(0.25, 0.5), rot(0.0, 1.2, 0.0, vec3(0.0, 0.0, 1.0), pi / 2.0))
+    chk_normal("capsule on box normal", flat, 0.0, 1.0, 0.0, 1e-9)
+    tk_check("capsule on box has two or more points", flat.n >= 2)
+    tk_check("capsule on box depths", all_depths_equal(flat, 0.05, 1e-9))
+    let endc: Manifold = collide(h1b, at(0.0, 0.0, 0.0), shape_capsule(0.25, 0.5), at(0.0, 1.7, 0.0))
+    chk_count("capsule end on box", endc, 1)
+    tk_near("capsule end depth", endc.pts[0].depth, 0.05, 1e-9)
+    chk_count("capsule box apart", collide(h1b, at(0.0, 0.0, 0.0), shape_capsule(0.25, 0.5), at(0.0, 2.0, 0.0)), 0)
+
+    # ---- heightfield: flat terrain at height 0, 5 x 5 samples, 1 m cells
+    let flatf: Shape = shape_heightfield(5, 5, 1.0, -2.0, -2.0)
+    let ff: Shape = hf_finalize(flatf)
+    let sh: Manifold = collide(shape_sphere(0.5), at(0.3, 0.4, 0.2), ff, at(0.0, 0.0, 0.0))
+    chk_count("sphere-heightfield count", sh, 1)
+    chk_normal("sphere-heightfield normal", sh, 0.0, -1.0, 0.0, 1e-12)
+    tk_near("sphere-heightfield depth", sh.pts[0].depth, 0.1, 1e-12)
+    chk_count("sphere-heightfield apart", collide(shape_sphere(0.5), at(0.3, 0.6, 0.2), ff, at(0.0, 0.0, 0.0)), 0)
+    chk_count("sphere off grid", collide(shape_sphere(0.5), at(5.0, 0.2, 0.0), ff, at(0.0, 0.0, 0.0)), 0)
+    let bh: Manifold = collide(b5, at(0.0, 0.45, 0.0), ff, at(0.0, 0.0, 0.0))
+    chk_count("box-heightfield count", bh, 4)
+    tk_check("box-heightfield depths", all_depths_equal(bh, 0.05, 1e-12))
+    chk_normal("box-heightfield normal", bh, 0.0, -1.0, 0.0, 1e-12)
+    let ch: Manifold = collide(shape_capsule(0.25, 0.5), rot(0.0, 0.2, 0.0, vec3(0.0, 0.0, 1.0), pi / 2.0), ff, at(0.0, 0.0, 0.0))
+    tk_check("capsule-heightfield has points", ch.n >= 2)
+    tk_check("capsule-heightfield depth", all_depths_equal(ch, 0.05, 1e-12))
+
+    # Slope: h = x tan(30 degrees). Sphere resting on the slope.
+    let sl: Shape = shape_heightfield(6, 6, 1.0, -3.0, -3.0)
+    let tn: f64 = tan(pi / 6.0)
+    for iz in 0 to 6 {
+        for ix in 0 to 6 {
+            hf_set(sl, ix, iz, (-3.0 + (ix as f64)) * tn)
+        }
+    }
+    let slf: Shape = hf_finalize(sl)
+    # Centre 0.45 above the surface along the surface normal.
+    let sn: Vec3 = vec3(-sin(pi / 6.0), cos(pi / 6.0), 0.0)
+    let sx: f64 = 0.7
+    let centre: Vec3 = vec3(sx + 0.45 * sn.x, sx * tn + 0.45 * sn.y, 0.3)
+    let ssl: Manifold = collide(shape_sphere(0.5), transform(centre, quat_identity()), slf, at(0.0, 0.0, 0.0))
+    chk_count("sphere on slope", ssl, 1)
+    chk_normal("slope normal", ssl, -sn.x, -sn.y, 0.0, 1e-9)
+    tk_near("slope depth", ssl.pts[0].depth, 0.05, 1e-9)
+    return tk_finish()
+}

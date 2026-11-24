@@ -1,0 +1,59 @@
+extern {
+    function printf(fmt: string, v: f64) -> i32
+    function fabs(x: f64) -> f64
+}
+
+let mut tk_checks: i32 = 0
+let mut tk_failures: i32 = 0
+
+export function tk_check(name: string, ok: bool) -> void {
+    tk_checks = tk_checks + 1
+    if !ok {
+        tk_failures = tk_failures + 1
+        println("FAIL")
+        println(name)
+    }
+}
+
+export function tk_near(name: string, got: f64, want: f64, tol: f64) -> void {
+    let ok: bool = fabs(got - want) <= tol
+    tk_check(name, ok)
+    if !ok {
+        printf("  got  %.12g\n", got)
+        printf("  want %.12g\n", want)
+    }
+}
+
+export function tk_value(label: string, v: f64) -> void {
+    println(label)
+    printf("  %.9g\n", v)
+}
+
+export function tk_finish() -> i32 {
+    println("checks")
+    println(tk_checks)
+    if tk_failures > 0 {
+        println("failures")
+        println(tk_failures)
+        return 1
+    }
+    println("ok")
+    return 0
+}
+
+# Deterministic generator for tests (64-bit LCG, uniform in [0, 1)).
+let mut tk_state: i64 = 88172645463325252
+
+export function tk_seed(s: i64) -> void {
+    tk_state = s
+}
+
+export function tk_rand() -> f64 {
+    tk_state = tk_state * 6364136223846793005 + 1442695040888963407
+    let hi: i64 = (tk_state >> 11) & 9007199254740991
+    return (hi as f64) / 9007199254740992.0
+}
+
+export function tk_rand_range(lo: f64, hi: f64) -> f64 {
+    return lo + (hi - lo) * tk_rand()
+}

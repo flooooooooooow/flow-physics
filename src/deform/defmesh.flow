@@ -1,0 +1,140 @@
+# @module deform.defmesh
+# The mesh contract of the shell deformation model, and an adapter for the loaded OBJ meshes of physics.meshio.
+#
+# Any triangle mesh can be deformed when it is given as a DefMesh: flat vertex arrays and a material id per
+# vertex. The shell nodes and the skin weights are built from the geometry at load time, so nothing here
+# refers to vertex numbers or counts of a particular car.
+#
+#   Frame      x forward, y up, z right, origin at the centre of mass, metres (the chassis frame of vehicle.hifi).
+#   pos        3 * nv floats
+#   col        3 * nv floats, linear rgb 0..1, the undamaged paint
+#   idx        3 * nt ints into the vertex arrays, counter clockwise seen from outside
+#   mat        nv ints, one of the DEF_MAT_* values below
+#
+# Materials. Body and trim carry the shell and dent. Glass and lights follow the panels they sit in, so they move
+# with the deformation, and glass turns pale where the panel under it has failed. Wheels do not deform at all
+# and are left out of the shell. A triangle takes the material of its first vertex only for reporting; every
+# per-vertex decision uses the material of that vertex.
+#
+# Names carry a def prefix.
+
+import physics.meshio { ObjMesh }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const DEF_MAT_BODY: i32 = 0
+export const DEF_MAT_GLASS: i32 = 1
+export const DEF_MAT_LIGHT: i32 = 2
+export const DEF_MAT_WHEEL: i32 = 3
+export const DEF_MAT_TRIM: i32 = 4
+
+export struct DefMesh {
+    ok: bool,
+    nv: i32,
+    nt: i32,
+    pos: ptr<f32>,
+    col: ptr<f32>,
+    idx: ptr<i32>,
+    mat: ptr<i32>,
+    minX: f64, minY: f64, minZ: f64,
+    maxX: f64, maxY: f64, maxZ: f64
+}
+
+export function defMeshNew(nv: i32, nt: i32) -> DefMesh {
+    return DefMesh {
+        ok: true, nv: nv, nt: nt,
+        pos: calloc((nv * 3) as i64, 4) as ptr<f32>,
+        col: calloc((nv * 3) as i64, 4) as ptr<f32>,
+        idx: calloc((nt * 3) as i64, 4) as ptr<i32>,
+        mat: calloc(nv as i64, 4) as ptr<i32>,
+        minX: 0.0, minY: 0.0, minZ: 0.0, maxX: 0.0, maxY: 0.0, maxZ: 0.0
+    }
+}
+
+# Fills the bounding box of the mesh.
+export function defMeshBounds(m: DefMesh) -> DefMesh {
+    let mut r: DefMesh = m
+    let mut x0: f64 = 1.0e30
+    let mut y0: f64 = 1.0e30
+    let mut z0: f64 = 1.0e30
+    let mut x1: f64 = -1.0e30
+    let mut y1: f64 = -1.0e30
+    let mut z1: f64 = -1.0e30
+    for i in 0 to m.nv {
+        let x: f64 = m.pos[i * 3] as f64
+        let y: f64 = m.pos[i * 3 + 1] as f64
+        let z: f64 = m.pos[i * 3 + 2] as f64
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+        if z < z0 { z0 = z }
+        if z > z1 { z1 = z }
+    }
+    r.minX = x0
+    r.minY = y0
+    r.minZ = z0
+    r.maxX = x1
+    r.maxY = y1
+    r.maxZ = z1
+    return r
+}
+
+# Adapter for a loaded OBJ model. The OBJ loader keeps no material names, so the material is read from the baked
+# vertex colour: a dark vertex above the belt line (the upper 45 percent of the height) is glass, any other dark
+# vertex is trim, the rest is body paint. A mesh with real material groups should fill `mat` itself instead.
+# Positions and colours are shared with the ObjMesh, indices are rebuilt with global vertex numbers.
+export function defMeshFromObj(o: ObjMesh) -> DefMesh {
+    let mut m: DefMesh = defMeshNew(o.nverts, o.ntris)
+    m.pos = o.pos
+    m.col = o.col
+    let h: f64 = (o.maxY - o.minY) as f64
+    let belt: f64 = (o.minY as f64) + 0.55 * h
+    for i in 0 to o.nverts {
+        let l: f64 = (o.col[i * 3] + o.col[i * 3 + 1] + o.col[i * 3 + 2]) as f64
+        let mut k: i32 = DEF_MAT_BODY
+        if l < 0.35 {
+            k = DEF_MAT_TRIM
+            if (o.pos[i * 3 + 1] as f64) > belt {
+                k = DEF_MAT_GLASS
+            }
+        }
+        m.mat[i] = k
+    }
+    for p in 0 to o.parts {
+        let v0: i32 = o.vstart[p]
+        let t0: i32 = o.tstart[p]
+        for q in 0 to o.tcount[p] {
+            let a: i32 = (t0 + q) * 3
+            m.idx[a] = o.idx[a] + v0
+            m.idx[a + 1] = o.idx[a + 1] + v0
+            m.idx[a + 2] = o.idx[a + 2] + v0
+        }
+    }
+    return defMeshBounds(m)
+}
+
+# Total area of the triangles whose three vertices all deform (everything except wheels).
+export function defMeshArea(m: DefMesh) -> f64 {
+    let mut s: f64 = 0.0
+    for t in 0 to m.nt {
+        let a: i32 = m.idx[t * 3]
+        let b: i32 = m.idx[t * 3 + 1]
+        let c: i32 = m.idx[t * 3 + 2]
+        if m.mat[a] != DEF_MAT_WHEEL {
+            let ux: f64 = (m.pos[b * 3] - m.pos[a * 3]) as f64
+            let uy: f64 = (m.pos[b * 3 + 1] - m.pos[a * 3 + 1]) as f64
+            let uz: f64 = (m.pos[b * 3 + 2] - m.pos[a * 3 + 2]) as f64
+            let vx: f64 = (m.pos[c * 3] - m.pos[a * 3]) as f64
+            let vy: f64 = (m.pos[c * 3 + 1] - m.pos[a * 3 + 1]) as f64
+            let vz: f64 = (m.pos[c * 3 + 2] - m.pos[a * 3 + 2]) as f64
+            let cx: f64 = uy * vz - uz * vy
+            let cy: f64 = uz * vx - ux * vz
+            let cz: f64 = ux * vy - uy * vx
+            s = s + 0.5 * sqrt(cx * cx + cy * cy + cz * cz)
+        }
+    }
+    return s
+}

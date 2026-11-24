@@ -1,0 +1,90 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_dot, vec3_sub, vec3_scale, vec3_length, vec3_cross }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle, quat_dot }
+import physics.shapes { Shape, shape_sphere, shape_box, shape_plane }
+import physics.world { World, world_new, world_step, world_add_body, world_add_static, world_pos, world_rot, world_lin_vel, world_ang_vel, world_set_material, world_is_sleeping }
+
+# Incline at angle theta that falls toward +x. Returns the world and ids.
+function slope_quat(theta: f64) -> Quat {
+    return quat_from_axis_angle(vec3(0.0, 0.0, 1.0), -theta)
+}
+
+function run_box(theta: f64, mu: f64, seconds: f64) -> f64 {
+    let g: f64 = 9.81
+    let q: Quat = slope_quat(theta)
+    let n: Vec3 = vec3(sin(theta), cos(theta), 0.0)
+    let down: Vec3 = vec3(cos(theta), -sin(theta), 0.0)
+    let mut w: World = world_new(8, 2)
+    let plane: i32 = world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), q)
+    world_set_material(&w, plane, mu, 0.0)
+    let start: Vec3 = vec3_scale(n, 0.5)
+    let b: i32 = world_add_body(&w, shape_box(0.5, 0.5, 0.5), start, q, 10.0)
+    world_set_material(&w, b, mu, 0.0)
+    let dt: f64 = 1.0 / 240.0
+    let steps: i32 = (seconds / dt) as i32
+    for i in 0 to steps {
+        world_step(&w, dt)
+    }
+    let s: f64 = vec3_dot(vec3_sub(world_pos(&w, b), start), down)
+    let drift: f64 = vec3_dot(vec3_sub(world_pos(&w, b), start), n)
+    let turned: f64 = 1.0 - quat_dot(world_rot(&w, b), q) * quat_dot(world_rot(&w, b), q)
+    tk_near("box stays on the plane", drift, 0.0, 0.01)
+    tk_near("box does not turn", turned, 0.0, 1e-5)
+    return s
+}
+
+function main() -> i32 {
+    let g: f64 = 9.81
+    let pi: f64 = 3.14159265358979323846
+    let th: f64 = pi / 6.0
+    let t: f64 = 1.5
+
+    # Frictionless: a = g sin(theta).
+    let s0: f64 = run_box(th, 0.0, t)
+    let a0: f64 = g * sin(th)
+    tk_near("frictionless slide distance", s0, 0.5 * a0 * t * t, 0.01 * 0.5 * a0 * t * t)
+
+    # Kinetic friction below the angle of repose: a = g (sin - mu cos).
+    let s1: f64 = run_box(th, 0.2, t)
+    let a1: f64 = g * (sin(th) - 0.2 * cos(th))
+    tk_near("friction 0.2 slide distance", s1, 0.5 * a1 * t * t, 0.01 * 0.5 * a1 * t * t)
+    let s2: f64 = run_box(th, 0.4, t)
+    let a2: f64 = g * (sin(th) - 0.4 * cos(th))
+    tk_near("friction 0.4 slide distance", s2, 0.5 * a2 * t * t, 0.01 * 0.5 * a2 * t * t)
+
+    # Static friction above tan(theta) = 0.577: the box holds.
+    let s3: f64 = run_box(th, 0.7, 3.0)
+    tk_near("friction 0.7 holds", s3, 0.0, 0.005)
+
+    # Just below the repose angle it slides, just above it holds.
+    let sl: f64 = run_box(th, 0.54, 2.0)
+    tk_check("mu 0.54 slides", sl > 0.2)
+    let sh: f64 = run_box(th, 0.62, 2.0)
+    tk_check("mu 0.62 holds", sh < 0.01)
+
+    # Solid sphere rolling without slipping: a = (5/7) g sin(theta).
+    let q: Quat = slope_quat(th)
+    let n: Vec3 = vec3(sin(th), cos(th), 0.0)
+    let down: Vec3 = vec3(cos(th), -sin(th), 0.0)
+    let mut w: World = world_new(8, 2)
+    let plane: i32 = world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), q)
+    world_set_material(&w, plane, 0.9, 0.0)
+    let r: f64 = 0.4
+    let start: Vec3 = vec3_scale(n, r)
+    let b: i32 = world_add_body(&w, shape_sphere(r), start, quat_identity(), 5.0)
+    world_set_material(&w, b, 0.9, 0.0)
+    let dt: f64 = 1.0 / 240.0
+    for i in 0 to 360 {
+        world_step(&w, dt)
+    }
+    let s: f64 = vec3_dot(vec3_sub(world_pos(&w, b), start), down)
+    let ar: f64 = 5.0 / 7.0 * g * sin(th)
+    tk_near("rolling distance", s, 0.5 * ar * t * t, 0.01 * 0.5 * ar * t * t)
+    let v: f64 = vec3_dot(world_lin_vel(&w, b), down)
+    let om: Vec3 = world_ang_vel(&w, b)
+    # Rolling down the slope turns about z with omega = v / r (clockwise for +x travel).
+    tk_near("speed", v, ar * t, 0.01 * ar * t)
+    tk_near("no slip: |omega| r = v", vec3_length(om) * r, v, 0.01 * v)
+    tk_near("spin axis is z", om.z * -1.0, vec3_length(om), 1e-3 * vec3_length(om))
+    return tk_finish()
+}

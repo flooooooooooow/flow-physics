@@ -1,0 +1,105 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_seed, tk_rand_range }
+import physics.math.scalar { maxf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_length, vec3_dot, vec3_sub, vec3_scale, vec3_normalize }
+import physics.math.mat3 { Mat3, mat3_mul, mat3_transpose, mat3_identity, mat3_det, mat3_max_diff, mat3_mul_vec }
+import physics.math.quat { Quat, quat, quat_identity, quat_mul, quat_conj, quat_normalize, quat_from_axis_angle, quat_exp, quat_log, quat_rotate, quat_inv_rotate, quat_integrate, quat_to_mat3, quat_from_mat3, quat_length, quat_dot }
+
+function rand_unit_quat() -> Quat {
+    return quat_normalize(quat(tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0)))
+}
+
+function rand_vec() -> Vec3 {
+    return vec3(tk_rand_range(-3.0, 3.0), tk_rand_range(-3.0, 3.0), tk_rand_range(-3.0, 3.0))
+}
+
+function main() -> i32 {
+    tk_seed(11)
+    let pi: f64 = 3.14159265358979323846
+
+    # Closed forms.
+    let qz: Quat = quat_from_axis_angle(vec3(0.0, 0.0, 1.0), pi / 2.0)
+    let rx: Vec3 = quat_rotate(qz, vec3(1.0, 0.0, 0.0))
+    tk_near("z90 maps x to y: x", rx.x, 0.0, 1e-15)
+    tk_near("z90 maps x to y: y", rx.y, 1.0, 1e-15)
+    let qx: Quat = quat_from_axis_angle(vec3(1.0, 0.0, 0.0), pi / 2.0)
+    let ry: Vec3 = quat_rotate(qx, vec3(0.0, 1.0, 0.0))
+    tk_near("x90 maps y to z: z", ry.z, 1.0, 1e-15)
+    let q180: Quat = quat_from_axis_angle(vec3(0.0, 1.0, 0.0), pi)
+    tk_near("y180 flips x", quat_rotate(q180, vec3(1.0, 0.0, 0.0)).x, -1.0, 1e-15)
+
+    # Composition order: (a*b) rotates by b first.
+    let comp: Quat = quat_mul(qz, qx)
+    let direct: Vec3 = quat_rotate(qz, quat_rotate(qx, vec3(0.3, -0.7, 1.1)))
+    let viaq: Vec3 = quat_rotate(comp, vec3(0.3, -0.7, 1.1))
+    tk_near("composition", vec3_length(vec3_sub(direct, viaq)), 0.0, 1e-14)
+
+    # Random invariants.
+    let mut worst_norm: f64 = 0.0
+    let mut worst_len: f64 = 0.0
+    let mut worst_rtr: f64 = 0.0
+    let mut worst_det: f64 = 0.0
+    let mut worst_mat: f64 = 0.0
+    let mut worst_comp: f64 = 0.0
+    let mut worst_rt: f64 = 0.0
+    let mut worst_log: f64 = 0.0
+    let mut worst_inv: f64 = 0.0
+    for i in 0 to 400 {
+        let a: Quat = rand_unit_quat()
+        let b: Quat = rand_unit_quat()
+        let v: Vec3 = rand_vec()
+        worst_norm = maxf(worst_norm, absf(quat_length(a) - 1.0))
+        worst_len = maxf(worst_len, absf(vec3_length(quat_rotate(a, v)) - vec3_length(v)))
+        let r: Mat3 = quat_to_mat3(a)
+        worst_rtr = maxf(worst_rtr, mat3_max_diff(mat3_mul(mat3_transpose(r), r), mat3_identity()))
+        worst_det = maxf(worst_det, absf(mat3_det(r) - 1.0))
+        let rv: Vec3 = mat3_mul_vec(r, v)
+        worst_mat = maxf(worst_mat, vec3_length(vec3_sub(rv, quat_rotate(a, v))))
+        # R(a*b) = R(a) R(b)
+        let rab: Mat3 = quat_to_mat3(quat_mul(a, b))
+        worst_comp = maxf(worst_comp, mat3_max_diff(rab, mat3_mul(r, quat_to_mat3(b))))
+        # matrix round trip, up to sign of q
+        let back: Quat = quat_from_mat3(r)
+        let d: f64 = quat_dot(back, a)
+        worst_rt = maxf(worst_rt, 1.0 - absf(d))
+        # exp(log(q)) = q up to sign
+        let e: Quat = quat_exp(quat_log(a))
+        worst_log = maxf(worst_log, 1.0 - absf(quat_dot(e, a)))
+        # inverse rotate undoes rotate
+        worst_inv = maxf(worst_inv, vec3_length(vec3_sub(quat_inv_rotate(a, quat_rotate(a, v)), v)))
+    }
+    tk_near("unit quaternion norm", worst_norm, 0.0, 1e-15)
+    tk_near("rotation preserves length", worst_len, 0.0, 1e-14)
+    tk_near("R^T R = I", worst_rtr, 0.0, 1e-14)
+    tk_near("det R = 1", worst_det, 0.0, 1e-14)
+    tk_near("matrix agrees with rotate", worst_mat, 0.0, 1e-14)
+    tk_near("R(ab) = R(a) R(b)", worst_comp, 0.0, 1e-14)
+    tk_near("matrix round trip", worst_rt, 0.0, 1e-14)
+    tk_near("exp(log q) = q", worst_log, 0.0, 1e-13)
+    tk_near("inverse rotate", worst_inv, 0.0, 1e-14)
+
+    # Exponential-map integration against the closed form.
+    let w: Vec3 = vec3(0.3, -1.2, 2.0)
+    let wl: f64 = vec3_length(w)
+    let mut q: Quat = quat_identity()
+    let h: f64 = 1.0 / 240.0
+    for i in 0 to 2400 {
+        q = quat_integrate(q, w, h)
+    }
+    let want: Quat = quat_from_axis_angle(w, wl * 10.0)
+    tk_near("integrate 10 s matches closed form", 1.0 - absf(quat_dot(q, want)), 0.0, 1e-13)
+
+    # Norm stays 1 over a long run with a large rate.
+    let mut q2: Quat = rand_unit_quat()
+    let wbig: Vec3 = vec3(30.0, -20.0, 45.0)
+    for i in 0 to 100000 {
+        q2 = quat_integrate(q2, wbig, 1.0 / 60.0)
+    }
+    tk_near("norm after 100000 big steps", quat_length(q2), 1.0, 1e-13)
+
+    # A step of many radians is still a pure rotation.
+    let q3: Quat = quat_integrate(quat_identity(), vec3(0.0, 0.0, 10.0), 1.0)
+    let r3: Vec3 = quat_rotate(q3, vec3(1.0, 0.0, 0.0))
+    tk_near("10 rad step: x", r3.x, cos(10.0), 1e-14)
+    tk_near("10 rad step: y", r3.y, sin(10.0), 1e-14)
+    return tk_finish()
+}

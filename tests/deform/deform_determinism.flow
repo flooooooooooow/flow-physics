@@ -1,0 +1,43 @@
+# Two runs of the same crash, with the shell built twice, give bit-identical node positions and plastic work.
+import physics.meshio { ObjMesh, objLoad }
+import deform.defmesh { DefMesh, defMeshFromObj }
+import deform.defshell { DefModel, defParamsDefault, defBuild, defCrushEnergy }
+import deform.defcrash { dcWallRun }
+import softbody.sbworld { sbPosX, sbPosY, sbPosZ }
+
+extern { function printf(fmt: string, ...) -> i32
+         function calloc(n: i64, size: i64) -> ptr<void> }
+
+function run(m: DefMesh, snap: ptr<f64>) -> f64 {
+    let d: DefModel = defBuild(m, defParamsDefault())
+    let out: ptr<f64> = calloc(24, 8) as ptr<f64>
+    dcWallRun(d, 40.0 / 3.6, 0.3, 0.05, 0.02, 1480.0, 1053.5, out)
+    for i in 0 to d.nNodes {
+        snap[i * 3] = sbPosX()[i]
+        snap[i * 3 + 1] = sbPosY()[i]
+        snap[i * 3 + 2] = sbPosZ()[i]
+    }
+    return defCrushEnergy(d)
+}
+
+function main() -> i32 {
+    let o: ObjMesh = objLoad("assets/vehicles/chrono_audi/derived/audi_body_lod1.obj", 16384)
+    let m: DefMesh = defMeshFromObj(o)
+    let a: ptr<f64> = calloc(9000, 8) as ptr<f64>
+    let b: ptr<f64> = calloc(9000, 8) as ptr<f64>
+    let ea: f64 = run(m, a)
+    let eb: f64 = run(m, b)
+    let mut diff: i32 = 0
+    for i in 0 to 3700 {
+        if a[i] != b[i] {
+            diff = diff + 1
+        }
+    }
+    printf("offset yawed crash run twice: differing position values %d, plastic work %.6f and %.6f J (difference %.3e)\n", diff, ea, eb, ea - eb)
+    if diff > 0 or ea != eb or !(ea > 0.0) {
+        println("FAIL deform_determinism")
+        return 1
+    }
+    println("PASS deform_determinism")
+    return 0
+}

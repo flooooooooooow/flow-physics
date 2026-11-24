@@ -1,0 +1,141 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_seed, tk_rand_range }
+import physics.math.scalar { maxf, absf, minf, clampf }
+import physics.math.vec3 { Vec3, vec3, vec3_length, vec3_sub, vec3_dot }
+import physics.math.mat3 { Mat3, mat3_at, mat3_mul, mat3_identity, mat3_max_diff }
+import physics.math.quat { quat_identity, quat_from_axis_angle }
+import physics.math.transform { Transform, transform }
+import physics.shapes { Shape, MassProps, Aabb, shape_sphere, shape_box, shape_capsule, shape_plane, shape_heightfield, hf_set, hf_get, hf_finalize, hf_height, hf_normal, shape_mass_props, shape_volume, shape_aabb, SHAPE_PLANE }
+
+# Midpoint-rule integration of volume and inertia over a bounding box, for
+# shapes given as an inside test. This is an independent check of the
+# analytic formulas.
+function inside_capsule(r: f64, hh: f64, x: f64, y: f64, z: f64) -> bool {
+    let cy: f64 = clampf(y, -hh, hh)
+    return x * x + (y - cy) * (y - cy) + z * z <= r * r
+}
+
+function main() -> i32 {
+    let pi: f64 = 3.14159265358979323846
+    # Sphere.
+    let sp: MassProps = shape_mass_props(shape_sphere(0.5), 800.0)
+    let sm: f64 = 800.0 * 4.0 / 3.0 * pi * 0.125
+    tk_near("sphere mass", sp.mass, sm, 1e-10)
+    tk_near("sphere inertia", mat3_at(sp.inertia, 1, 1), 0.4 * sm * 0.25, 1e-10)
+    tk_near("sphere inverse inertia", mat3_at(sp.inv_inertia, 2, 2) * mat3_at(sp.inertia, 2, 2), 1.0, 1e-14)
+    tk_near("sphere inv mass", sp.inv_mass * sp.mass, 1.0, 1e-14)
+
+    # Box: unit cube of mass 1 has I = 1/6 on the diagonal.
+    let cb: MassProps = shape_mass_props(shape_box(0.5, 0.5, 0.5), 1.0)
+    tk_near("cube mass", cb.mass, 1.0, 1e-14)
+    tk_near("cube inertia", mat3_at(cb.inertia, 0, 0), 1.0 / 6.0, 1e-14)
+    tk_near("cube off diagonal", mat3_at(cb.inertia, 0, 1), 0.0, 0.0)
+    # Box 2 x 4 x 6 (half 1, 2, 3), density 1: m = 48.
+    let bb: MassProps = shape_mass_props(shape_box(1.0, 2.0, 3.0), 1.0)
+    tk_near("box mass", bb.mass, 48.0, 1e-12)
+    tk_near("box Ixx", mat3_at(bb.inertia, 0, 0), 48.0 / 12.0 * (16.0 + 36.0), 1e-10)
+    tk_near("box Iyy", mat3_at(bb.inertia, 1, 1), 48.0 / 12.0 * (4.0 + 36.0), 1e-10)
+    tk_near("box Izz", mat3_at(bb.inertia, 2, 2), 48.0 / 12.0 * (4.0 + 16.0), 1e-10)
+
+    # Capsule limits. Zero cylinder length is a sphere.
+    let c0: MassProps = shape_mass_props(shape_capsule(0.5, 0.0), 800.0)
+    tk_near("capsule h=0 mass", c0.mass, sm, 1e-10)
+    tk_near("capsule h=0 Ixx", mat3_at(c0.inertia, 0, 0), 0.4 * sm * 0.25, 1e-10)
+    # Thin capsule approaches a rod: I = m L^2 / 12 about a transverse axis.
+    let thin: MassProps = shape_mass_props(shape_capsule(1.0e-6, 1.0), 1.0e12)
+    tk_near("thin capsule rod inertia", mat3_at(thin.inertia, 0, 0) / (thin.mass * 4.0 / 12.0), 1.0, 1e-5)
+    # Numerical integration for a fat capsule.
+    let r: f64 = 0.4
+    let hh: f64 = 0.7
+    let cm: MassProps = shape_mass_props(shape_capsule(r, hh), 1.0)
+    let n: i32 = 90
+    let ex: f64 = r
+    let ey: f64 = hh + r
+    let dx: f64 = 2.0 * ex / (n as f64)
+    let dy: f64 = 2.0 * ey / (n as f64)
+    let mut vol: f64 = 0.0
+    let mut ixx: f64 = 0.0
+    let mut iyy: f64 = 0.0
+    for i in 0 to n {
+        let x: f64 = -ex + (i as f64 + 0.5) * dx
+        for j in 0 to n {
+            let y: f64 = -ey + (j as f64 + 0.5) * dy
+            for k in 0 to n {
+                let z: f64 = -ex + (k as f64 + 0.5) * dx
+                if inside_capsule(r, hh, x, y, z) {
+                    let dv: f64 = dx * dy * dx
+                    vol = vol + dv
+                    ixx = ixx + (y * y + z * z) * dv
+                    iyy = iyy + (x * x + z * z) * dv
+                }
+            }
+        }
+    }
+    tk_near("capsule volume vs integration", cm.mass / vol, 1.0, 5e-3)
+    tk_near("capsule Ixx vs integration", mat3_at(cm.inertia, 0, 0) / ixx, 1.0, 5e-3)
+    tk_near("capsule Iyy vs integration", mat3_at(cm.inertia, 1, 1) / iyy, 1.0, 5e-3)
+    tk_near("capsule volume formula", shape_volume(shape_capsule(r, hh)), cm.mass, 1e-14)
+
+    # Static shapes have no mass.
+    let pm: MassProps = shape_mass_props(shape_plane(vec3(0.0, 1.0, 0.0), 0.0), 1.0)
+    tk_near("plane inv mass", pm.inv_mass, 0.0, 0.0)
+
+    # Plane normal is normalised.
+    let pl: Shape = shape_plane(vec3(0.0, 3.0, 4.0), 2.0)
+    tk_near("plane normal length", vec3_length(pl.normal), 1.0, 1e-15)
+    tk_check("plane kind", pl.kind == SHAPE_PLANE)
+
+    # Bounding boxes.
+    let id: Transform = transform(vec3(1.0, 2.0, 3.0), quat_identity())
+    let a1: Aabb = shape_aabb(shape_sphere(0.5), id)
+    tk_near("sphere aabb lo x", a1.lo.x, 0.5, 1e-15)
+    tk_near("sphere aabb hi z", a1.hi.z, 3.5, 1e-15)
+    let rot45: Transform = transform(vec3(0.0, 0.0, 0.0), quat_from_axis_angle(vec3(0.0, 0.0, 1.0), pi / 4.0))
+    let a2: Aabb = shape_aabb(shape_box(1.0, 1.0, 1.0), rot45)
+    tk_near("rotated box aabb x", a2.hi.x, sqrt(2.0), 1e-14)
+    tk_near("rotated box aabb z", a2.hi.z, 1.0, 1e-14)
+    let side: Transform = transform(vec3(0.0, 0.0, 0.0), quat_from_axis_angle(vec3(0.0, 0.0, 1.0), pi / 2.0))
+    let a3: Aabb = shape_aabb(shape_capsule(0.25, 1.0), side)
+    tk_near("lying capsule aabb x", a3.hi.x, 1.25, 1e-14)
+    tk_near("lying capsule aabb y", a3.hi.y, 0.25, 1e-14)
+
+    # Heightfield: a plane z-slope is reproduced exactly.
+    let hf: Shape = shape_heightfield(9, 7, 0.5, -2.0, -1.5)
+    for iz in 0 to 7 {
+        for ix in 0 to 9 {
+            let x: f64 = -2.0 + (ix as f64) * 0.5
+            let z: f64 = -1.5 + (iz as f64) * 0.5
+            hf_set(hf, ix, iz, 0.5 * x + 0.25 * z + 1.0)
+        }
+    }
+    let hff: Shape = hf_finalize(hf)
+    tk_near("hf min", hff.hf_ymin, 0.5 * -2.0 + 0.25 * -1.5 + 1.0, 1e-14)
+    tk_near("hf max", hff.hf_ymax, 0.5 * 2.0 + 0.25 * 1.5 + 1.0, 1e-14)
+    tk_seed(5)
+    let mut worst_h: f64 = 0.0
+    let mut worst_n: f64 = 0.0
+    let nexp: Vec3 = vec3(-0.5, 1.0, -0.25)
+    let nl: f64 = vec3_length(nexp)
+    for i in 0 to 300 {
+        let x: f64 = tk_rand_range(-2.0, 2.0)
+        let z: f64 = tk_rand_range(-1.5, 1.5)
+        worst_h = maxf(worst_h, absf(hf_height(hff, x, z) - (0.5 * x + 0.25 * z + 1.0)))
+        let nn: Vec3 = hf_normal(hff, x, z)
+        worst_n = maxf(worst_n, vec3_length(vec3_sub(nn, vec3(nexp.x / nl, nexp.y / nl, nexp.z / nl))))
+    }
+    tk_near("hf plane height exact", worst_h, 0.0, 1e-13)
+    tk_near("hf plane normal exact", worst_n, 0.0, 1e-13)
+    let ah: Aabb = shape_aabb(hff, id)
+    tk_near("hf aabb lo y", ah.lo.y, 2.0 + hff.hf_ymin, 1e-14)
+    tk_near("hf aabb hi x", ah.hi.x, 1.0 + 2.0, 1e-14)
+
+    # Heightfield: node values, and a single bump interpolates continuously.
+    let bump: Shape = shape_heightfield(3, 3, 1.0, 0.0, 0.0)
+    hf_set(bump, 1, 1, 2.0)
+    tk_near("bump node", hf_height(bump, 1.0, 1.0), 2.0, 1e-15)
+    tk_near("bump edge node", hf_height(bump, 0.0, 1.0), 0.0, 1e-15)
+    # On the (0,0)-(1,1) diagonal of cell (0,0) the height is the midpoint of the end heights.
+    tk_near("bump diagonal", hf_height(bump, 0.5, 0.5), 1.0, 1e-15)
+    let eps: f64 = 1.0e-9
+    tk_near("continuous across diagonal", hf_height(bump, 0.5 + eps, 0.5 - eps) - hf_height(bump, 0.5 - eps, 0.5 + eps), 0.0, 1e-8)
+    return tk_finish()
+}

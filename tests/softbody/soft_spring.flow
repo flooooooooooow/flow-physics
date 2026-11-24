@@ -1,0 +1,61 @@
+# Spring-mass-damper against the closed form of a damped oscillator.
+#
+# One node of mass m hangs from a fixed node on a beam of stiffness k and damping c. The
+# displacement from equilibrium is x(t) = x0 exp(-z w t) (cos(wd t) + z w / wd sin(wd t)) with
+# w = sqrt(k / m), z = c / (2 sqrt(k m)) and wd = w sqrt(1 - z^2) (Meirovitch, Fundamentals of
+# Vibrations, 2001, section 2.2). The test runs 1.5 s and compares the position every 10 ms.
+# Pass when the largest error is below 0.5 percent of the initial displacement.
+
+import softbody.sbworld { sbInit, sbAddNode, sbAddBeam, sbFinalize, sbStep, sbPosY, sbSetNodeFlag, sbSetNodePosition, sbStartLeapfrog, sbSetGravity, sbSetStep, sbShutdown }
+
+extern {
+    function exp(x: f64) -> f64
+    function cos(x: f64) -> f64
+    function sin(x: f64) -> f64
+    function sqrt(x: f64) -> f64
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let m: f64 = 2.0
+    let k: f64 = 2000.0
+    let c: f64 = 20.0
+    let x0: f64 = 0.1
+    sbInit(4, 4, 4, 1)
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetStep(0.0005)
+    let a: i32 = sbAddNode(0.0, 0.0, 0.0, 1.0)
+    sbSetNodeFlag(a, 1)
+    let b: i32 = sbAddNode(0.0, -1.0, 0.0, m)
+    let br: i32 = sbAddBeam(a, b, k, c)
+    sbSetNodePosition(b, 0.0, -1.0 - x0, 0.0)
+    sbFinalize()
+    sbStartLeapfrog()
+    let w: f64 = sqrt(k / m)
+    let z: f64 = c / (2.0 * sqrt(k * m))
+    let wd: f64 = w * sqrt(1.0 - z * z)
+    let mut worst: f64 = 0.0
+    let steps: i32 = 3000
+    for s in 1 to steps + 1 {
+        sbStep()
+        if s % 20 == 0 {
+            let t: f64 = (s as f64) * 0.0005
+            let xe: f64 = x0 * exp(0.0 - z * w * t) * (cos(wd * t) + z * w / wd * sin(wd * t))
+            let xn: f64 = -1.0 - sbPosY()[b]
+            let mut err: f64 = xn - xe
+            if err < 0.0 {
+                err = 0.0 - err
+            }
+            if err > worst {
+                worst = err
+            }
+        }
+    }
+    printf("spring: worst error %.3e m (%.3f percent of x0)\n", worst, 100.0 * worst / x0)
+    if worst < 0.005 * x0 {
+        println("PASS soft_spring")
+        return 0
+    }
+    println("FAIL soft_spring")
+    return 1
+}

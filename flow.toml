@@ -1,0 +1,18 @@
+[package]
+name = "flow-physics"
+version = "0.1.0"
+description = "Rigid bodies, contacts, joints, soft bodies, shell deformation and frame analysis in Flow"
+license = "MIT"
+
+[paths]
+physics = "src/physics"
+softbody = "src/softbody"
+structure = "src/structure"
+deform = "src/deform"
+# import roots of the dependencies
+herbie = "flow_packages/herbie/src"
+
+[dependencies]
+herbie = { git = "https://github.com/flooooooooooow/herbie", rev = "318a75c8bf43ef5b1ddb6f8830faab3439990ebd" }
+
+[dev-dependencies]

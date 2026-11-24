@@ -1,0 +1,137 @@
+# @module physics.body
+# Rigid body state and the small operations the solver needs on it.
+#
+# Bodies live in an array owned by the world and are addressed by index.
+# A body with inv_mass == 0 is static: impulses do not move it.
+
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_add, vec3_sub, vec3_scale, vec3_cross, vec3_dot, vec3_madd }
+import physics.math.mat3 { Mat3, mat3_zero, mat3_identity, mat3_mul_vec, mat3_similarity, mat3_inverse }
+import physics.math.quat { Quat, quat_identity, quat_to_mat3, quat_exp, quat_mul, quat_normalize }
+import physics.shapes { Shape, MassProps, shape_sphere, shape_mass_props, mass_props_static }
+
+export const BODY_STATIC: i32 = 0
+export const BODY_DYNAMIC: i32 = 1
+
+export struct Body {
+    kind: i32,
+    shape: Shape,
+    pos: Vec3,
+    rot: Quat,
+    lin_vel: Vec3,
+    ang_vel: Vec3,
+    force: Vec3,
+    torque: Vec3,
+    mass: f64,
+    inv_mass: f64,
+    inertia_local: Mat3,
+    inv_inertia_local: Mat3,
+    inv_inertia_world: Mat3,
+    friction: f64,
+    restitution: f64,
+    gravity_scale: f64,
+    linear_damping: f64,
+    angular_damping: f64,
+    group: i32,
+    sleeping: i32,
+    sleep_time: f64,
+    pseudo_v: Vec3,
+    pseudo_w: Vec3,
+    island: i32,
+    user: i32,
+    save_pos: Vec3,
+    save_rot: Quat,
+    prev_v: Vec3,
+    prev_w: Vec3,
+    joined: i32
+}
+
+export function body_make(kind: i32, shape: Shape, pos: Vec3, rot: Quat, mp: MassProps) -> Body {
+    return Body {
+        kind: kind,
+        shape: shape,
+        pos: pos,
+        rot: rot,
+        lin_vel: vec3_zero(),
+        ang_vel: vec3_zero(),
+        force: vec3_zero(),
+        torque: vec3_zero(),
+        mass: mp.mass,
+        inv_mass: mp.inv_mass,
+        inertia_local: mp.inertia,
+        inv_inertia_local: mp.inv_inertia,
+        inv_inertia_world: mp.inv_inertia,
+        friction: 0.5,
+        restitution: 0.0,
+        gravity_scale: 1.0,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        group: 0,
+        sleeping: 0,
+        sleep_time: 0.0,
+        pseudo_v: vec3_zero(),
+        pseudo_w: vec3_zero(),
+        island: 0,
+        user: 0,
+        save_pos: pos,
+        save_rot: rot,
+        prev_v: vec3_zero(),
+        prev_w: vec3_zero(),
+        joined: 0
+    }
+}
+
+export function body_refresh_inertia(b: ptr<Body>) -> void {
+    if b.inv_mass > 0.0 {
+        b.inv_inertia_world = mat3_similarity(quat_to_mat3(b.rot), b.inv_inertia_local)
+    }
+}
+
+# World-frame inertia tensor of the body at orientation q.
+export function body_inertia_world(b: ptr<Body>, q: Quat) -> Mat3 {
+    return mat3_similarity(quat_to_mat3(q), b.inertia_local)
+}
+
+export function body_inv_inertia_at(b: ptr<Body>, q: Quat) -> Mat3 {
+    return mat3_similarity(quat_to_mat3(q), b.inv_inertia_local)
+}
+
+# Velocity of the material point at offset r from the centre of mass.
+export function body_point_velocity(b: ptr<Body>, r: Vec3) -> Vec3 {
+    return vec3_add(b.lin_vel, vec3_cross(b.ang_vel, r))
+}
+
+export function body_apply_impulse(b: ptr<Body>, j: Vec3, r: Vec3) -> void {
+    b.lin_vel = vec3_madd(b.lin_vel, j, b.inv_mass)
+    b.ang_vel = vec3_add(b.ang_vel, mat3_mul_vec(b.inv_inertia_world, vec3_cross(r, j)))
+}
+
+export function body_kinetic_energy(b: ptr<Body>) -> f64 {
+    if b.inv_mass == 0.0 {
+        return 0.0
+    }
+    let iw: Mat3 = body_inertia_world(b, b.rot)
+    return 0.5 * b.mass * vec3_dot(b.lin_vel, b.lin_vel) + 0.5 * vec3_dot(b.ang_vel, mat3_mul_vec(iw, b.ang_vel))
+}
+
+# Angular momentum about the centre of mass.
+export function body_angular_momentum(b: ptr<Body>) -> Vec3 {
+    return mat3_mul_vec(body_inertia_world(b, b.rot), b.ang_vel)
+}
+
+# Advance orientation under constant world angular momentum L, treating the
+# inertia tensor as rotating with the body. The angular velocity is
+# w = I(q)^-1 L; the orientation is advanced by a midpoint rule with two
+# fixed-point passes, then w is recomputed from L. This conserves L exactly
+# and keeps the energy error second order, so a spinning asymmetric body does
+# not gain energy the way explicit gyroscopic integration does.
+export function body_integrate_rotation(b: ptr<Body>, l: Vec3, dt: f64) -> void {
+    let q0: Quat = b.rot
+    let mut w: Vec3 = mat3_mul_vec(body_inv_inertia_at(b, q0), l)
+    for it in 0 to 2 {
+        let qm: Quat = quat_normalize(quat_mul(quat_exp(vec3_scale(w, 0.5 * dt)), q0))
+        w = mat3_mul_vec(body_inv_inertia_at(b, qm), l)
+    }
+    let q1: Quat = quat_normalize(quat_mul(quat_exp(vec3_scale(w, dt)), q0))
+    b.rot = q1
+    b.ang_vel = mat3_mul_vec(body_inv_inertia_at(b, q1), l)
+}

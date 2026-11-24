@@ -1,0 +1,56 @@
+# A stack of boxes knocked over by a sphere.
+#
+# Record: flow record examples/box_stack.flow --frames 150 --gif docs/media/box_stack.gif
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import physics.math.vec3 { Vec3, vec3, vec3_zero }
+import physics.math.quat { quat_identity }
+import physics.shapes { shape_box, shape_sphere, shape_plane }
+import physics.world { World, world_new, world_step_frame, world_add_body, world_add_static, world_set_material, world_set_lin_vel, world_kinetic_energy }
+import physics.viz { viz_init, viz_camera, viz_clear, viz_body, viz_floor, viz_finish }
+
+const WIN_W: i32 = 480
+const WIN_H: i32 = 360
+
+function main() -> i32 {
+    if !viz_init(WIN_W, WIN_H, 50.0) {
+        return 1
+    }
+    let mut w: World = world_new(64, 1)
+    let floor: i32 = world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    world_set_material(&w, floor, 0.6, 0.0)
+    let mut ids: array<i32, 6> = [0, 0, 0, 0, 0, 0]
+    for i in 0 to 6 {
+        ids[i] = world_add_body(&w, shape_box(0.5, 0.5, 0.5), vec3(0.0, 0.5 + (i as f64), 0.0), quat_identity(), 120.0)
+        world_set_material(&w, ids[i], 0.6, 0.05)
+    }
+    let ball: i32 = world_add_body(&w, shape_sphere(0.7), vec3(-9.0, 2.2, 0.0), quat_identity(), 500.0)
+    world_set_material(&w, ball, 0.4, 0.2)
+    world_set_lin_vel(&w, ball, vec3(11.0, 0.5, 0.0))
+
+    let g: Gfx = gfx_open(WIN_W, WIN_H, "BOX STACK - flow-physics")
+    let mut frame: i32 = 0
+    while frame < 100000 {
+        if !gfx_frame_pump(g) {
+            break
+        }
+        world_step_frame(&w, 1.0 / 30.0, 8)
+        viz_camera(6.5, 4.4, 10.5, 1.5, 1.9, 0.0)
+        viz_clear(0.05, 0.07, 0.13, 0.17, 0.21, 0.30)
+        for i in 0 to 6 {
+            let t: f32 = (i as f32) / 5.0
+            viz_body(&w, ids[i], 0.95 - 0.5 * t, 0.55 + 0.1 * t, 0.25 + 0.5 * t)
+        }
+        viz_body(&w, ball, 0.90, 0.85, 0.30)
+        viz_floor(0.0, 14.0, 14, 0.22, 0.26, 0.34, 0.30, 0.35, 0.46)
+        viz_finish(g)
+        gfx_draw_text(g, 8, 6, "BOX STACK", 2, 240, 240, 246)
+        gfx_draw_text(g, 8, WIN_H - 18, "FLOW-PHYSICS  6 BOXES 1 SPHERE", 1, 160, 165, 180)
+        gfx_present(g)
+        frame = frame + 1
+    }
+    gfx_close(g)
+    return 0
+}

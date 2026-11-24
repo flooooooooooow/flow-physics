@@ -1,0 +1,84 @@
+# A sealed gas volume carries a weight.
+#
+# A closed box of 12 outward triangles (0.5 m cube) is held with its bottom nodes fixed and its
+# top nodes free to move only in y, tied to a common apex so the lid stays level. A mass of 400 kg rests on the top. The gas is isothermal,
+# p_abs V = p_abs0 V0, with an initial gauge pressure of 20 kPa on 101325 Pa of ambient pressure.
+# Balance of forces on the lid gives the absolute pressure p = p_atm + M g / A, so the height is
+# h = p_abs0 V0 / (A p) (ideal gas law, isothermal, Atkins, Physical Chemistry, chapter 1). The
+# test settles the lid with velocity damping and compares V / A with h (the lid tilts a few
+# millimetres because the two triangles of each quad load the corner nodes unequally, so the
+# mean node height is not used). Pass when the error is within 0.1 percent.
+
+import softbody.sbworld { sbInit, sbAddNode, sbAddBeam, sbFinalize, sbStep, sbStartLeapfrog, sbSetGravity, sbSetStep, sbSetNodeFlag, sbSetNodeMass, sbNodeCount, sbTriCount, sbPosY, sbTriSetPressure, sbAddPressureGroup, sbSetVelocityDamping, sbVolumeOf, sbPressureOf, SB_FIXED, SB_LOCKXZ }
+import softbody.sbshapes { sbsBlock }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let patm: f64 = 101325.0
+    let g0: f64 = 20000.0
+    let mass: f64 = 400.0
+    let side: f64 = 0.5
+    sbInit(16, 100, 40, 1)
+    sbSetGravity(0.0, -9.81, 0.0)
+    sbSetStep(0.0005)
+    let first: i32 = sbsBlock(2, 2, 2, side, 0.0, 0.0, 0.0, 8.0, 1.0, 1.0, 0.1, 0.01)
+    let pg: i32 = sbAddPressureGroup(g0, patm)
+    for t in 0 to sbTriCount() {
+        sbTriSetPressure(t, pg)
+    }
+    for i in 0 to 2 {
+        for k in 0 to 2 {
+            let bot: i32 = first + (i * 2 + 0) * 2 + k
+            let top: i32 = first + (i * 2 + 1) * 2 + k
+            sbSetNodeFlag(bot, SB_FIXED)
+            sbSetNodeFlag(top, SB_LOCKXZ)
+            sbSetNodeMass(top, mass / 4.0)
+        }
+    }
+    # a pyramid of stiff beams from the four lid nodes to an apex keeps the lid level
+    let apex: i32 = sbAddNode(0.25, 1.0, 0.25, 1.0)
+    sbSetNodeFlag(apex, SB_LOCKXZ)
+    for i in 0 to 2 {
+        for k in 0 to 2 {
+            let top: i32 = first + (i * 2 + 1) * 2 + k
+            let bb: i32 = sbAddBeam(apex, top, 1.0e5, 20.0)
+        }
+    }
+    sbFinalize()
+    sbSetVelocityDamping(8.0)
+    sbStartLeapfrog()
+    for s in 0 to 20000 {
+        sbStep()
+    }
+    let mut h: f64 = 0.0
+    let mut spread: f64 = 0.0
+    for i in 0 to 2 {
+        for k in 0 to 2 {
+            h = h + 0.25 * sbPosY()[first + (i * 2 + 1) * 2 + k]
+        }
+    }
+    for i in 0 to 2 {
+        for k in 0 to 2 {
+            let d: f64 = sbPosY()[first + (i * 2 + 1) * 2 + k] - h
+            if d > spread {
+                spread = d
+            }
+        }
+    }
+    let a: f64 = side * side
+    let v0: f64 = side * side * side
+    let p: f64 = patm + (mass + 1.0) * 9.81 / a
+    let hRef: f64 = (g0 + patm) * v0 / (a * p)
+    let err: f64 = (sbVolumeOf(pg) / a - hRef) / hRef
+    printf("pressure: lid level spread %.2e m\n", spread)
+    printf("pressure: mean lid height %.6f m, closed form for V/A %.6f m, error of V/A %.4f percent, gauge pressure %.1f Pa, volume %.6f\n", h, hRef, 100.0 * err, sbPressureOf(pg), sbVolumeOf(pg))
+    if err < 0.001 and err > -0.001 {
+        println("PASS soft_pressure")
+        return 0
+    }
+    println("FAIL soft_pressure")
+    return 1
+}

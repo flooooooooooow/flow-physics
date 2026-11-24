@@ -1,0 +1,599 @@
+# @module softbody.sbcar
+# Procedural passenger car skeleton for the soft-body solver.
+#
+# The body is a lattice of nodes on a grid that follows a side profile (hood, windscreen, roof,
+# rear window, boot). Every grid cell holds edge, face diagonal and space diagonal beams. Cells
+# in the wheel arches are left out. The front and rear crumple zones have yield forces that rise
+# from the outer end toward the passenger cell, which has no yield. Each wheel is two rings of
+# nodes around a hub, joined to the body by six spring beams. The engine is a mass lump on the
+# body nodes nearest to its position. Node masses are set so that the total mass, the centre of
+# gravity and the yaw inertia match the targets (see sbCarMassProps and the report).
+#
+# Axes: x forward, y up, z left. The rear axle is at x = -wheelbase / 2.
+
+import softbody.sbworld { sbAddNode, sbAddBeam, sbAddTri, sbSetNodeFlag, sbSetNodeRadius, sbSetNodeFriction, sbSetNodeMass, sbBeamSetKind, sbBeamSetPlastic, sbSetGroup, sbNodeCount, sbBeamCount, sbTriCount, sbPosX, sbPosY, sbPosZ, sbMassArr, sbNodeGroup, SB_COLLIDER, SB_TRI_COLLIDE, SB_TRI_AERO }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function sqrt(x: f64) -> f64
+    function floor(x: f64) -> f64
+    function exp(x: f64) -> f64
+}
+
+struct SbCarParams {
+    length: f64,
+    width: f64,
+    height: f64,
+    wheelbase: f64,
+    track: f64,
+    mass: f64,
+    frontWeight: f64,
+    cgHeight: f64,
+    yawGyration: f64,
+    engineMass: f64,
+    unsprung: f64,
+    cell: f64,
+    kEdge: f64,
+    beamDamp: f64,
+    noseCrush: f64,
+    rootCrush: f64,
+    rearCrush: f64,
+    frontZone: f64,
+    rearZone: f64,
+    cabinFactor: f64,
+    wheelRadius: f64,
+    wheelWidth: f64,
+    kSuspension: f64,
+    spaceDiagonals: f64
+}
+
+let mut sbc_rep: ptr<f64> = null
+let mut sbc_first: i32 = 0
+let mut sbc_last: i32 = 0
+
+# Pointer to a parameter block filled with defaults for a mid-size saloon of 1500 kg.
+export function sbCarDefaults() -> ptr<SbCarParams> {
+    let p: ptr<SbCarParams> = calloc(1, 512) as ptr<SbCarParams>
+    p.length = 4.6
+    p.width = 1.8
+    p.height = 1.45
+    p.wheelbase = 2.7
+    p.track = 1.55
+    p.mass = 1500.0
+    p.frontWeight = 0.58
+    p.cgHeight = 0.55
+    p.yawGyration = 1.3
+    p.engineMass = 160.0
+    p.unsprung = 25.0
+    p.cell = 0.2
+    p.kEdge = 1.4e5
+    p.beamDamp = 2.0
+    p.noseCrush = 4000.0
+    p.rootCrush = 7000.0
+    p.rearCrush = 5000.0
+    p.frontZone = 0.28
+    p.rearZone = 0.18
+    p.cabinFactor = 2.5
+    p.wheelRadius = 0.31
+    p.wheelWidth = 0.18
+    p.kSuspension = 6.0e4
+    p.spaceDiagonals = 0.0
+    return p
+}
+
+# Values of the last build and mass check, by index:
+# 0 total mass, 1 to 3 centre of gravity, 4 to 6 inertia about x, y, z through the centre of
+# gravity, 7 nodes, 8 beams, 9 triangles, 10 lightest node, 11 residual of the weight solve, 12 front axle x,
+# 13 rear axle x, 14 nose x, 15 tail x, 16 floor y, 17 body nodes, 18 first node, 19 last node + 1
+export function sbCarReport(i: i32) -> f64 {
+    return sbc_rep[i]
+}
+
+# Roof and body profile: height of the top surface at fraction u of the length (0 tail, 1 nose).
+function sbcTop(u: f64, h: f64) -> f64 {
+    let roof: f64 = h
+    let deck: f64 = 0.69 * h
+    let cowl: f64 = 0.70 * h
+    let nose: f64 = 0.55 * h
+    if u < 0.15 {
+        return deck
+    }
+    if u < 0.32 {
+        return deck + (roof - deck) * (u - 0.15) / 0.17
+    }
+    if u < 0.62 {
+        return roof
+    }
+    if u < 0.74 {
+        return roof + (cowl - roof) * (u - 0.62) / 0.12
+    }
+    return cowl + (nose - cowl) * (u - 0.74) / 0.26
+}
+
+# Yield force of a beam at fraction u along the car. Zero means the beam does not yield.
+function sbcYield(u: f64, p: ptr<SbCarParams>) -> f64 {
+    let fz: f64 = p.frontZone
+    let rz: f64 = p.rearZone
+    if u > 1.0 - fz {
+        let d: f64 = (u - (1.0 - fz)) / fz
+        return p.rootCrush + (p.noseCrush - p.rootCrush) * d
+    }
+    if u < rz {
+        let d: f64 = (rz - u) / rz
+        return p.rootCrush + (p.rearCrush - p.rootCrush) * d
+    }
+    return 0.0
+}
+
+function sbcIdx(nx: i32, ny: i32, nz: i32, i: i32, j: i32, k: i32) -> i32 {
+    return (i * ny + j) * nz + k
+}
+
+function sbcAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+function sbcQuad(a: i32, b: i32, c: i32, d: i32) -> void {
+    if a >= 0 and b >= 0 and c >= 0 and d >= 0 {
+        let f: i32 = SB_TRI_COLLIDE | SB_TRI_AERO
+        let t0: i32 = sbAddTri(a, b, c, f)
+        let t1: i32 = sbAddTri(a, c, d, f)
+    }
+}
+
+# Builds a wheel of two rings around a hub at (x, y, z). Returns the hub node.
+function sbcWheel(p: ptr<SbCarParams>, x: f64, y: f64, z: f64) -> i32 {
+    let n: i32 = 12
+    let hubMass: f64 = 0.2 * p.unsprung
+    let ringMass: f64 = 0.8 * p.unsprung / 24.0
+    let hub: i32 = sbAddNode(x, y, z, hubMass)
+    sbSetNodeFlag(hub, 0)
+    let r: f64 = p.wheelRadius
+    let hw: f64 = 0.5 * p.wheelWidth
+    let first: i32 = sbNodeCount()
+    for s in 0 to 2 {
+        for a in 0 to n {
+            let ang: f64 = 6.283185307179586 * (a as f64) / (n as f64)
+            let id: i32 = sbAddNode(x + r * sbcSin(ang + 1.5707963267948966), y + r * sbcSin(ang), z - hw + (s as f64) * p.wheelWidth, ringMass)
+            sbSetNodeFlag(id, SB_COLLIDER)
+            sbSetNodeRadius(id, 0.02)
+            sbSetNodeFriction(id, 0.02)
+        }
+    }
+    let k: f64 = 2.0 * p.kEdge
+    for s in 0 to 2 {
+        for a in 0 to n {
+            let i0: i32 = first + s * n + a
+            let i1: i32 = first + s * n + (a + 1) % n
+            let b0: i32 = sbAddBeam(i0, i1, k, p.beamDamp)
+            let b1: i32 = sbAddBeam(i0, hub, k, p.beamDamp)
+        }
+    }
+    for a in 0 to n {
+        let i0: i32 = first + a
+        let j0: i32 = first + n + a
+        let j1: i32 = first + n + (a + 1) % n
+        let b0: i32 = sbAddBeam(i0, j0, k, p.beamDamp)
+        let b1: i32 = sbAddBeam(i0, j1, k, p.beamDamp)
+    }
+    return hub
+}
+
+extern {
+    function sin(x: f64) -> f64
+}
+
+function sbcSin(x: f64) -> f64 {
+    return sin(x)
+}
+
+# Builds the car in node group `group`. Returns 0 on success. The world must have room for
+# about 1800 nodes, 22000 beams and 2000 triangles with the default cell size.
+export function sbCarBuild(p: ptr<SbCarParams>, group: i32) -> i32 {
+    if sbc_rep == null {
+        sbc_rep = calloc(32, 8) as ptr<f64>
+    }
+    sbSetGroup(group)
+    let len: f64 = p.length
+    let wb: f64 = p.wheelbase
+    let xr: f64 = 0.0 - 0.5 * wb
+    let xf: f64 = 0.5 * wb
+    let xmin: f64 = xr - 0.217 * len
+    let xmax: f64 = xmin + len
+    let floorY: f64 = 0.22
+    let nxc: i32 = floor(len / p.cell + 0.5) as i32
+    let nx: i32 = nxc + 1
+    let ny: i32 = 7
+    let nz: i32 = 9
+    let map: ptr<i32> = calloc((nx * ny * nz) as i64, 4) as ptr<i32>
+    sbc_first = sbNodeCount()
+    # nodes
+    for i in 0 to nx {
+        let x: f64 = xmin + len * (i as f64) / (nxc as f64)
+        let u: f64 = (x - xmin) / len
+        let top: f64 = sbcTop(u, p.height)
+        let mut taper: f64 = 1.0
+        if u > 0.85 {
+            let q: f64 = (u - 0.85) / 0.15
+            taper = 1.0 - 0.18 * q * q
+        }
+        if u < 0.08 {
+            let q: f64 = (0.08 - u) / 0.08
+            taper = 1.0 - 0.10 * q * q
+        }
+        for j in 0 to ny {
+            let fj: f64 = (j as f64) / ((ny - 1) as f64)
+            let y: f64 = floorY + (top - floorY) * fj
+            let ws: f64 = 1.0 - 0.14 * fj * fj
+            for k in 0 to nz {
+                let z: f64 = ((k as f64) / ((nz - 1) as f64) - 0.5) * p.width * ws * taper
+                let mut hole: bool = false
+                if y < 0.62 and sbcAbs(z) > 0.5 {
+                    if sbcAbs(x - xf) < 0.40 or sbcAbs(x - xr) < 0.40 {
+                        hole = true
+                    }
+                }
+                let ix: i32 = sbcIdx(nx, ny, nz, i, j, k)
+                map[ix] = -1
+                if not hole {
+                    let id: i32 = sbAddNode(x, y, z, 1.0)
+                    sbSetNodeFlag(id, SB_COLLIDER)
+                    sbSetNodeRadius(id, 0.03)
+                    sbSetNodeFriction(id, 0.3)
+                    map[ix] = id
+                }
+            }
+        }
+    }
+    let nBody: i32 = sbNodeCount() - sbc_first
+    # beams
+    let di: array<i32, 13> = [1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1]
+    let dj: array<i32, 13> = [0, 1, 0, 1, -1, 0, 0, 1, 1, 1, 1, -1, -1]
+    let dk: array<i32, 13> = [0, 0, 1, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1]
+    for i in 0 to nx {
+        for j in 0 to ny {
+            for k in 0 to nz {
+                let a: i32 = map[sbcIdx(nx, ny, nz, i, j, k)]
+                if a >= 0 {
+                    let mut nOff: i32 = 9
+                    if p.spaceDiagonals > 0.5 {
+                        nOff = 13
+                    }
+                    for o in 0 to nOff {
+                        let ii: i32 = i + di[o]
+                        let jj: i32 = j + dj[o]
+                        let kk: i32 = k + dk[o]
+                        if ii < nx and jj >= 0 and jj < ny and kk >= 0 and kk < nz {
+                            let b: i32 = map[sbcIdx(nx, ny, nz, ii, jj, kk)]
+                            if b >= 0 {
+                                let mut kind: i32 = 0
+                                if o >= 3 {
+                                    kind = 1
+                                }
+                                if o >= 9 {
+                                    kind = 2
+                                }
+                                let mut kb: f64 = p.kEdge
+                                if kind == 1 {
+                                    kb = 0.5 * p.kEdge
+                                }
+                                if kind == 2 {
+                                    kb = 0.35 * p.kEdge
+                                }
+                                let xm: f64 = 0.5 * (sbPosX()[a] + sbPosX()[b])
+                                let u: f64 = (xm - xmin) / len
+                                let fy: f64 = sbcYield(u, p)
+                                if fy == 0.0 {
+                                    kb = kb * p.cabinFactor
+                                }
+                                let id: i32 = sbAddBeam(a, b, kb, p.beamDamp)
+                                if fy > 0.0 {
+                                    let mut fyl: f64 = fy
+                                    if kind == 1 {
+                                        fyl = 0.7 * fy
+                                    }
+                                    if kind == 2 {
+                                        fyl = 0.5 * fy
+                                    }
+                                    sbBeamSetPlastic(id, 1.5 * fyl, fyl, 0.05, 0.15)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    # skin triangles on the outer faces of the grid
+    for j in 0 to ny - 1 {
+        for k in 0 to nz - 1 {
+            sbcQuad(map[sbcIdx(nx, ny, nz, nx - 1, j, k)], map[sbcIdx(nx, ny, nz, nx - 1, j + 1, k)], map[sbcIdx(nx, ny, nz, nx - 1, j + 1, k + 1)], map[sbcIdx(nx, ny, nz, nx - 1, j, k + 1)])
+            sbcQuad(map[sbcIdx(nx, ny, nz, 0, j, k)], map[sbcIdx(nx, ny, nz, 0, j, k + 1)], map[sbcIdx(nx, ny, nz, 0, j + 1, k + 1)], map[sbcIdx(nx, ny, nz, 0, j + 1, k)])
+        }
+    }
+    for k in 0 to nz - 1 {
+        for i in 0 to nx - 1 {
+            sbcQuad(map[sbcIdx(nx, ny, nz, i, ny - 1, k)], map[sbcIdx(nx, ny, nz, i, ny - 1, k + 1)], map[sbcIdx(nx, ny, nz, i + 1, ny - 1, k + 1)], map[sbcIdx(nx, ny, nz, i + 1, ny - 1, k)])
+            sbcQuad(map[sbcIdx(nx, ny, nz, i, 0, k)], map[sbcIdx(nx, ny, nz, i + 1, 0, k)], map[sbcIdx(nx, ny, nz, i + 1, 0, k + 1)], map[sbcIdx(nx, ny, nz, i, 0, k + 1)])
+        }
+    }
+    for i in 0 to nx - 1 {
+        for j in 0 to ny - 1 {
+            sbcQuad(map[sbcIdx(nx, ny, nz, i, j, nz - 1)], map[sbcIdx(nx, ny, nz, i + 1, j, nz - 1)], map[sbcIdx(nx, ny, nz, i + 1, j + 1, nz - 1)], map[sbcIdx(nx, ny, nz, i, j + 1, nz - 1)])
+            sbcQuad(map[sbcIdx(nx, ny, nz, i, j, 0)], map[sbcIdx(nx, ny, nz, i, j + 1, 0)], map[sbcIdx(nx, ny, nz, i + 1, j + 1, 0)], map[sbcIdx(nx, ny, nz, i + 1, j, 0)])
+        }
+    }
+    free(map as ptr<void>)
+    # wheels
+    let hubs: ptr<i32> = calloc(4, 4) as ptr<i32>
+    let hubY: f64 = p.wheelRadius
+    let hz: f64 = 0.5 * p.track
+    hubs[0] = sbcWheel(p, xf, hubY, hz)
+    hubs[1] = sbcWheel(p, xf, hubY, 0.0 - hz)
+    hubs[2] = sbcWheel(p, xr, hubY, hz)
+    hubs[3] = sbcWheel(p, xr, hubY, 0.0 - hz)
+    # suspension: six spring beams from each hub to the nearest body nodes above it
+    for w in 0 to 4 {
+        let h: i32 = hubs[w]
+        let mut used: i32 = 0
+        let taken: ptr<i32> = calloc(8, 4) as ptr<i32>
+        for q in 0 to 6 {
+            let mut best: i32 = -1
+            let mut bd: f64 = 1.0e30
+            for i in sbc_first to sbc_first + nBody {
+                if sbPosY()[i] > hubY + 0.05 {
+                    let dx: f64 = sbPosX()[i] - sbPosX()[h]
+                    let dy: f64 = sbPosY()[i] - sbPosY()[h]
+                    let dz: f64 = sbPosZ()[i] - sbPosZ()[h]
+                    let d: f64 = dx * dx + dy * dy + dz * dz
+                    let mut skip: bool = false
+                    for t in 0 to q {
+                        if taken[t] == i {
+                            skip = true
+                        }
+                    }
+                    if d < bd and not skip {
+                        bd = d
+                        best = i
+                    }
+                }
+            }
+            taken[q] = best
+            let id: i32 = sbAddBeam(h, best, p.kSuspension, 600.0)
+        }
+        free(taken as ptr<void>)
+    }
+    free(hubs as ptr<void>)
+    sbc_last = sbNodeCount()
+    sbcAssignMass(p, nBody, xr, xf)
+    sbc_rep[7] = sbNodeCount() as f64
+    sbc_rep[8] = sbBeamCount() as f64
+    sbc_rep[9] = sbTriCount() as f64
+    sbc_rep[12] = xf
+    sbc_rep[13] = xr
+    sbc_rep[14] = xmax
+    sbc_rep[15] = xmin
+    sbc_rep[16] = floorY
+    sbc_rep[17] = nBody as f64
+    sbc_rep[18] = sbc_first as f64
+    sbc_rep[19] = sbc_last as f64
+    sbCarMassProps(group)
+    return 0
+}
+
+# Sets node masses. Wheels have fixed masses. The engine is a lump on the six body nodes nearest
+# to a point in the engine bay. The rest is spread over the body nodes with weights
+# w = exp(a xi + b eta + s zeta), where xi and eta are scaled coordinates and zeta the squared
+# distance from the target centre of gravity. The three coefficients solve three
+# equations by Newton iteration: the x and y moments about the target centre of gravity and the yaw inertia about it.
+function sbcAssignMass(p: ptr<SbCarParams>, nBody: i32, xr: f64, xf: f64) -> void {
+    let first: i32 = sbc_first
+    let total: f64 = p.mass
+    let xt: f64 = xf - (1.0 - p.frontWeight) * p.wheelbase
+    let yt: f64 = p.cgHeight
+    let izzT: f64 = total * p.yawGyration * p.yawGyration
+    # engine lump
+    let ex: f64 = xf + 0.05
+    let ey: f64 = 0.50
+    let taken: ptr<i32> = calloc(8, 4) as ptr<i32>
+    for q in 0 to 6 {
+        let mut best: i32 = -1
+        let mut bd: f64 = 1.0e30
+        for i in first to first + nBody {
+            let dx: f64 = sbPosX()[i] - ex
+            let dy: f64 = sbPosY()[i] - ey
+            let dz: f64 = sbPosZ()[i]
+            let d: f64 = dx * dx + dy * dy + dz * dz
+            let mut skip: bool = false
+            for t in 0 to q {
+                if taken[t] == best {
+                    skip = false
+                }
+                if taken[t] == i {
+                    skip = true
+                }
+            }
+            if d < bd and not skip {
+                bd = d
+                best = i
+            }
+        }
+        taken[q] = best
+    }
+    let engNode: ptr<f64> = calloc((nBody + 4) as i64, 8) as ptr<f64>
+    for q in 0 to 6 {
+        engNode[taken[q] - first] = p.engineMass / 6.0
+    }
+    free(taken as ptr<void>)
+    # fixed moments: wheels and engine
+    let mut mFix: f64 = 0.0
+    let mut mxFix: f64 = 0.0
+    let mut myFix: f64 = 0.0
+    let mut rFix: f64 = 0.0
+    for i in first + nBody to sbc_last {
+        let m: f64 = sbMassArr()[i]
+        mFix = mFix + m
+        mxFix = mxFix + m * sbPosX()[i]
+        myFix = myFix + m * sbPosY()[i]
+        let dx: f64 = sbPosX()[i] - xt
+        rFix = rFix + m * (dx * dx + sbPosZ()[i] * sbPosZ()[i])
+    }
+    for q in 0 to nBody {
+        let m: f64 = engNode[q]
+        if m > 0.0 {
+            let i: i32 = first + q
+            mFix = mFix + m
+            mxFix = mxFix + m * sbPosX()[i]
+            myFix = myFix + m * sbPosY()[i]
+            let dx: f64 = sbPosX()[i] - xt
+            rFix = rFix + m * (dx * dx + sbPosZ()[i] * sbPosZ()[i])
+        }
+    }
+    # every body node gets a floor mass so that no node is light enough to limit the time step
+    let mf: f64 = 0.6
+    let mut sx: f64 = 0.0
+    let mut sy: f64 = 0.0
+    let mut sr: f64 = 0.0
+    for q in 0 to nBody {
+        let i: i32 = first + q
+        let dxx: f64 = sbPosX()[i] - xt
+        sx = sx + sbPosX()[i]
+        sy = sy + sbPosY()[i]
+        sr = sr + dxx * dxx + sbPosZ()[i] * sbPosZ()[i]
+    }
+    let mbAll: f64 = total - mFix
+    let mb: f64 = mbAll - mf * (nBody as f64)
+    let xb: f64 = (total * xt - mxFix - mf * sx) / mb
+    let yb: f64 = (total * yt - myFix - mf * sy) / mb
+    let rb: f64 = (izzT - rFix - mf * sr) / mb
+    # Newton iteration on theta = (a, b, s) for the weights w = exp(a xi + b eta + s zeta), which
+    # stay positive. Residuals: sum w (c - C) for c in {x, y, r2} with C the body targets.
+    let l: f64 = p.length
+    let h: f64 = p.height
+    let xc: f64 = xt
+    let yc: f64 = yt
+    let w: ptr<f64> = calloc((nBody + 4) as i64, 8) as ptr<f64>
+    let th: ptr<f64> = calloc(16, 8) as ptr<f64>
+    let mut res0: f64 = 0.0
+    for it in 0 to 40 {
+        let mut m00: f64 = 0.0
+        let mut m01: f64 = 0.0
+        let mut m02: f64 = 0.0
+        let mut m10: f64 = 0.0
+        let mut m11: f64 = 0.0
+        let mut m12: f64 = 0.0
+        let mut m20: f64 = 0.0
+        let mut m21: f64 = 0.0
+        let mut m22: f64 = 0.0
+        let mut r0: f64 = 0.0
+        let mut r1: f64 = 0.0
+        let mut r2: f64 = 0.0
+        let mut ws: f64 = 0.0
+        for q in 0 to nBody {
+            let i: i32 = first + q
+            let x: f64 = sbPosX()[i]
+            let y: f64 = sbPosY()[i]
+            let z: f64 = sbPosZ()[i]
+            let xi: f64 = (x - xc) / l
+            let eta: f64 = (y - yc) / h
+            let dxx: f64 = x - xt
+            let r2i: f64 = dxx * dxx + z * z
+            let zeta: f64 = r2i / (l * l)
+            let wi: f64 = exp(th[0] * xi + th[1] * eta + th[2] * zeta)
+            ws = ws + wi
+            let cx: f64 = x - xb
+            let cy: f64 = y - yb
+            let cr: f64 = (r2i - rb) / (l * l)
+            r0 = r0 + wi * cx
+            r1 = r1 + wi * cy
+            r2 = r2 + wi * cr
+            m00 = m00 + wi * xi * cx
+            m01 = m01 + wi * eta * cx
+            m02 = m02 + wi * zeta * cx
+            m10 = m10 + wi * xi * cy
+            m11 = m11 + wi * eta * cy
+            m12 = m12 + wi * zeta * cy
+            m20 = m20 + wi * xi * cr
+            m21 = m21 + wi * eta * cr
+            m22 = m22 + wi * zeta * cr
+        }
+        res0 = sbcAbs(r0 / ws) + sbcAbs(r1 / ws) + sbcAbs(r2 / ws)
+        let det: f64 = m00 * (m11 * m22 - m12 * m21) - m01 * (m10 * m22 - m12 * m20) + m02 * (m10 * m21 - m11 * m20)
+        let d0: f64 = (r0 * (m11 * m22 - m12 * m21) - m01 * (r1 * m22 - m12 * r2) + m02 * (r1 * m21 - m11 * r2)) / det
+        let d1: f64 = (m00 * (r1 * m22 - m12 * r2) - r0 * (m10 * m22 - m12 * m20) + m02 * (m10 * r2 - r1 * m20)) / det
+        let d2: f64 = (m00 * (m11 * r2 - r1 * m21) - m01 * (m10 * r2 - r1 * m20) + r0 * (m10 * m21 - m11 * m20)) / det
+        th[0] = th[0] - d0
+        th[1] = th[1] - d1
+        th[2] = th[2] - d2
+    }
+    let mut wsum: f64 = 0.0
+    for q in 0 to nBody {
+        let i: i32 = first + q
+        let x: f64 = sbPosX()[i]
+        let y: f64 = sbPosY()[i]
+        let z: f64 = sbPosZ()[i]
+        let dxx: f64 = x - xt
+        w[q] = exp(th[0] * (x - xc) / l + th[1] * (y - yc) / h + th[2] * (dxx * dxx + z * z) / (l * l))
+        wsum = wsum + w[q]
+    }
+    for q in 0 to nBody {
+        sbSetNodeMass(first + q, mf + mb * w[q] / wsum + engNode[q])
+    }
+    sbc_rep[11] = res0
+    free(th as ptr<void>)
+    free(w as ptr<void>)
+    free(engNode as ptr<void>)
+}
+
+# Total mass, centre of gravity and inertia about the centre of gravity of one node group.
+# Results go to the report: 0 mass, 1 to 3 centre of gravity, 4 to 6 inertia about x, y, z,
+# 10 lightest node.
+export function sbCarMassProps(group: i32) -> void {
+    let n: i32 = sbNodeCount()
+    let mut m: f64 = 0.0
+    let mut cx: f64 = 0.0
+    let mut cy: f64 = 0.0
+    let mut cz: f64 = 0.0
+    let mut mn: f64 = 1.0e30
+    for i in 0 to n {
+        if sbNodeGroup()[i] == group {
+            let mi: f64 = sbMassArr()[i]
+            m = m + mi
+            cx = cx + mi * sbPosX()[i]
+            cy = cy + mi * sbPosY()[i]
+            cz = cz + mi * sbPosZ()[i]
+            if mi < mn {
+                mn = mi
+            }
+        }
+    }
+    cx = cx / m
+    cy = cy / m
+    cz = cz / m
+    let mut ixx: f64 = 0.0
+    let mut iyy: f64 = 0.0
+    let mut izz: f64 = 0.0
+    for i in 0 to n {
+        if sbNodeGroup()[i] == group {
+            let mi: f64 = sbMassArr()[i]
+            let dx: f64 = sbPosX()[i] - cx
+            let dy: f64 = sbPosY()[i] - cy
+            let dz: f64 = sbPosZ()[i] - cz
+            ixx = ixx + mi * (dy * dy + dz * dz)
+            iyy = iyy + mi * (dx * dx + dz * dz)
+            izz = izz + mi * (dx * dx + dy * dy)
+        }
+    }
+    sbc_rep[0] = m
+    sbc_rep[1] = cx
+    sbc_rep[2] = cy
+    sbc_rep[3] = cz
+    sbc_rep[4] = ixx
+    sbc_rep[5] = iyy
+    sbc_rep[6] = izz
+    sbc_rep[10] = mn
+}

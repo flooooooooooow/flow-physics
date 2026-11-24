@@ -1,0 +1,116 @@
+# Aerodynamic force on triangles.
+#
+# Part 1. A flat plate of two triangles (area 1 m^2) faces a wind of 20 m/s along its normal.
+# The normal pressure model gives F = 1/2 rho A Cn v^2 (Hoerner, Fluid-Dynamic Drag, 1965: a
+# flat plate normal to the flow has a drag coefficient of about 1.17 to 1.28, and the model
+# takes Cn as an input). The test sets rho = 1.2 and Cn = 1.2 and checks the summed force
+# within 0.1 percent. It also checks that a plate seen from behind feels the shielded force
+# (cshield times the windward force).
+#
+# Part 2. The sedan in a 30 m/s head wind. The force is summed and printed as a drag area
+# CdA = F / (1/2 rho v^2) and, with the frontal area of the model, as Cd. A passenger car has
+# Cd near 0.3 and a frontal area near 2.2 m^2 (Hucho, Aerodynamics of Road Vehicles, 1998,
+# chapter 1). Cn = 0.3 was chosen before the run and not fitted. The printed value shows what the
+# crude normal-pressure model gives for this geometry. It is not a validation.
+
+import softbody.sbworld { sbInit, sbAddNode, sbAddTri, sbSetNodeFlag, sbFinalize, sbStep, sbSetGravity, sbSetStep, sbSetAero, sbSetWind, sbForceX, sbForceY, sbNodeCount, sbShutdown, sbPosX, sbPosY, sbPosZ, SB_FIXED, SB_TRI_AERO, SB_TRI_COLLIDE, sbTriCount, sbTriA, sbTriB, sbTriC }
+import softbody.sbcar { sbCarDefaults, SbCarParams, sbCarBuild, sbCarReport }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+    function sqrt(x: f64) -> f64
+}
+
+function plate() -> f64 {
+    # square plate of side 1 m in the plane x = 0 with its normal along +x; returns the summed x force
+    sbInit(8, 8, 8, 1)
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetStep(0.0005)
+    sbSetAero(1.2, 1.2, 0.3, 0.0)
+    sbSetWind(-20.0, 0.0, 0.0)
+    let a: i32 = sbAddNode(0.0, -0.5, -0.5, 1.0)
+    let b: i32 = sbAddNode(0.0, 0.5, -0.5, 1.0)
+    let c: i32 = sbAddNode(0.0, 0.5, 0.5, 1.0)
+    let d: i32 = sbAddNode(0.0, -0.5, 0.5, 1.0)
+    for i in 0 to 4 {
+        sbSetNodeFlag(i, SB_FIXED)
+    }
+    # winding a, b, c has normal (b - a) x (c - a) = (0,1,0) x (0,1,1) = (1, 0, 0): faces +x
+    let t0: i32 = sbAddTri(a, b, c, SB_TRI_AERO)
+    let t1: i32 = sbAddTri(a, c, d, SB_TRI_AERO)
+    sbFinalize()
+    sbStep()
+    let mut f: f64 = 0.0
+    for i in 0 to 4 {
+        f = f + sbForceX()[i]
+    }
+    sbShutdown()
+    return f
+}
+
+function plateReversed(wind: f64) -> f64 {
+    sbInit(8, 8, 8, 1)
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetStep(0.0005)
+    sbSetAero(1.2, 1.2, 0.3, 0.0)
+    sbSetWind(wind, 0.0, 0.0)
+    let a: i32 = sbAddNode(0.0, -0.5, -0.5, 1.0)
+    let b: i32 = sbAddNode(0.0, 0.5, -0.5, 1.0)
+    let c: i32 = sbAddNode(0.0, 0.5, 0.5, 1.0)
+    let d: i32 = sbAddNode(0.0, -0.5, 0.5, 1.0)
+    for i in 0 to 4 {
+        sbSetNodeFlag(i, SB_FIXED)
+    }
+    let t0: i32 = sbAddTri(a, b, c, SB_TRI_AERO)
+    let t1: i32 = sbAddTri(a, c, d, SB_TRI_AERO)
+    sbFinalize()
+    sbStep()
+    let mut f: f64 = 0.0
+    for i in 0 to 4 {
+        f = f + sbForceX()[i]
+    }
+    sbShutdown()
+    return f
+}
+
+function main() -> i32 {
+    let mut ok: bool = true
+    # wind moves toward -x at 20 m/s; the plate is fixed, normal +x, so it faces the wind
+    let f: f64 = plate()
+    let want: f64 = 0.5 * 1.2 * 1.0 * 1.2 * 400.0
+    printf("aero: plate facing the wind: force %.4f N, closed form %.4f N\n", f, want)
+    if f > 0.0 or (0.0 - f - want) > 0.001 * want or (0.0 - f - want) < 0.0 - 0.001 * want {
+        ok = false
+    }
+    # wind from the other side: the plate is in the wake and feels the shielded suction
+    let fr: f64 = plateReversed(20.0)
+    printf("aero: plate seen from behind: force %.4f N, shielded closed form %.4f N\n", fr, 0.3 * want)
+    if (fr - 0.3 * want) > 0.001 * want or (fr - 0.3 * want) < 0.0 - 0.001 * want {
+        ok = false
+    }
+    # sedan, 30 m/s head wind
+    sbInit(2600, 26000, 3000, 1)
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetStep(0.0005)
+    sbSetAero(1.2, 0.3, 0.3, 0.005)
+    sbSetWind(-30.0, 0.0, 0.0)
+    let p: ptr<SbCarParams> = sbCarDefaults()
+    let rc: i32 = sbCarBuild(p, 0)
+    let crit: f64 = sbFinalize()
+    sbStep()
+    let mut fx: f64 = 0.0
+    for i in 0 to sbNodeCount() {
+        fx = fx + sbForceX()[i]
+    }
+    let cda: f64 = (0.0 - fx) / (0.5 * 1.2 * 900.0)
+    printf("aero: sedan in a 30 m/s head wind: drag force %.1f N, CdA %.3f m^2 (Cn 0.3, a calibration input); Cd 0.3 with 2.2 m^2 would be 0.66 m^2\n", 0.0 - fx, cda)
+    if cda < 0.1 or cda > 3.0 {
+        ok = false
+    }
+    if ok {
+        println("PASS soft_aero")
+        return 0
+    }
+    println("FAIL soft_aero")
+    return 1
+}

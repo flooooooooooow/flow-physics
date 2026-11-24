@@ -1,0 +1,66 @@
+# Frontal rigid-barrier crash of the procedural sedan at 56 km/h.
+#
+# The speed is the full-width frontal test speed of the US NCAP (35 mph, NHTSA). The car is
+# the default 1500 kg sedan of softbody.sbcar. It settles on its suspension, then hits a rigid
+# wall at 15.556 m/s with free rolling wheels (wheel node friction 0.02). The cabin floor
+# deceleration is the mean velocity of 60 floor nodes under the passenger cell, differenced and
+# filtered with the SAE J211 channel class 60 filter. The pulse is written to
+# build/soft_crash_pulse.csv.
+#
+# This test asserts that the run is physically sane. It does not assert agreement with real
+# crash data. The numbers are compared with the ranges of a mid-size car at the end of the
+# output, and docs/softbody.md reports them with the limits of the comparison. Pass when:
+#   the car stops (cabin floor velocity reaches zero) within 0.25 s of first contact,
+#   the cabin floor crush is between 0.2 m and 1.5 m,
+#   the peak filtered deceleration is between 10 g and 100 g,
+#   the energy ledger closes within 6 percent of the initial kinetic energy,
+#   no beam breaks (the car has no break strengths) and the rebound speed is below 20 percent of
+#   the impact speed.
+
+import softbody.sbworld { sbShutdown }
+import softbody.sbcar { sbCarDefaults, SbCarParams }
+import softbody.sbcrash { sbCrashRun, sbCrashRep }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    let p: ptr<SbCarParams> = sbCarDefaults()
+    let rc: i32 = sbCrashRun(p, 15.556, 4, 0.30, "build/soft_crash_pulse.csv", true)
+    let ke0: f64 = sbCrashRep(9)
+    printf("crash: %.0f nodes, %.0f beams, mass %.1f kg, impact speed %.3f m/s (%.1f km/h), settle speed %.4f m/s\n", sbCrashRep(25), sbCrashRep(26), sbCrashRep(27), sbCrashRep(0), 3.6 * sbCrashRep(0), sbCrashRep(22))
+    printf("crash: peak cabin floor deceleration %.1f g (CFC 60), raw %.1f g, at %.0f ms after contact\n", sbCrashRep(1), sbCrashRep(23), 1000.0 * sbCrashRep(2))
+    printf("crash: dynamic crush %.3f m, residual crush %.3f m, time to zero velocity %.0f ms, last wall contact %.0f ms after first contact\n", sbCrashRep(3), sbCrashRep(6), 1000.0 * sbCrashRep(4), 1000.0 * sbCrashRep(5))
+    printf("crash: rebound speed %.2f m/s (%.1f percent of impact), mean deceleration to zero velocity %.1f g\n", sbCrashRep(7), 100.0 * sbCrashRep(7) / sbCrashRep(0), sbCrashRep(8))
+    printf("crash: energy in kinetic %.0f J; out: kinetic %.0f, beam elastic %.0f, plastic %.0f, beam damping %.0f, contact loss %.0f, gravity %.0f, contact elastic %.0f J\n", ke0, sbCrashRep(10), sbCrashRep(11), sbCrashRep(12), sbCrashRep(13), sbCrashRep(14), sbCrashRep(15), sbCrashRep(16))
+    printf("crash: energy ledger residual %.0f J (%.2f percent of kinetic in), tail average %.0f J\n", sbCrashRep(17), 100.0 * sbCrashRep(17) / ke0, sbCrashRep(28))
+    printf("crash: step wall time %.3f ms with 4 threads\n", 1000.0 * sbCrashRep(20) / sbCrashRep(19))
+    let mut ok: bool = rc == 0
+    if sbCrashRep(4) <= 0.0 or sbCrashRep(4) > 0.25 {
+        ok = false
+    }
+    if sbCrashRep(3) < 0.2 or sbCrashRep(3) > 1.5 {
+        ok = false
+    }
+    if sbCrashRep(1) < 10.0 or sbCrashRep(1) > 100.0 {
+        ok = false
+    }
+    let closure: f64 = sbCrashRep(17) / ke0
+    if closure > 0.06 or closure < -0.06 {
+        ok = false
+    }
+    if sbCrashRep(18) > 0.0 or sbCrashRep(7) > 0.2 * sbCrashRep(0) {
+        ok = false
+    }
+    let inPeak: bool = sbCrashRep(1) >= 30.0 and sbCrashRep(1) <= 45.0
+    let inCrush: bool = sbCrashRep(3) >= 0.5 and sbCrashRep(3) <= 0.75
+    let inTime: bool = sbCrashRep(4) >= 0.08 and sbCrashRep(4) <= 0.12
+    printf("crash: reference ranges (mid-size car, full-width barrier at 56 km/h): peak 30 to 45 g: %d, dynamic crush 0.5 to 0.75 m: %d, time to zero velocity near 100 ms (80 to 120 ms): %d\n", inPeak as i32, inCrush as i32, inTime as i32)
+    if ok {
+        println("PASS soft_crash")
+        return 0
+    }
+    println("FAIL soft_crash")
+    return 1
+}

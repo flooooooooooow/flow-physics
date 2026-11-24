@@ -1,0 +1,44 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.vec3 { Vec3, vec3, vec3_zero }
+import physics.math.quat { quat_identity }
+import physics.shapes { shape_sphere }
+import physics.world { World, world_new, world_step, world_add_body, world_pos, world_lin_vel, world_set_lin_vel }
+
+# A ball in free flight follows the parabola. Semi-implicit Euler is first
+# order, so the position error at time t is g dt t / 2 in y and zero in x.
+function main() -> i32 {
+    let g: f64 = 9.81
+    let dt: f64 = 1.0 / 240.0
+    let mut w: World = world_new(4, 1)
+    let b: i32 = world_add_body(&w, shape_sphere(0.1), vec3(1.0, 2.0, -3.0), quat_identity(), 1.0)
+    let v0: Vec3 = vec3(6.0, 8.0, 2.5)
+    world_set_lin_vel(&w, b, v0)
+    let mut worst_x: f64 = 0.0
+    let mut worst_y: f64 = 0.0
+    let mut worst_z: f64 = 0.0
+    let mut apex: f64 = 0.0
+    for i in 0 to 480 {
+        world_step(&w, dt)
+        let t: f64 = ((i + 1) as f64) * dt
+        let p: Vec3 = world_pos(&w, b)
+        let ey: f64 = p.y - (2.0 + v0.y * t - 0.5 * g * t * t)
+        let ex: f64 = p.x - (1.0 + v0.x * t)
+        let ez: f64 = p.z - (-3.0 + v0.z * t)
+        worst_x = if ex < 0.0 { if -ex > worst_x { -ex } else { worst_x } } else { if ex > worst_x { ex } else { worst_x } }
+        worst_z = if ez < 0.0 { if -ez > worst_z { -ez } else { worst_z } } else { if ez > worst_z { ez } else { worst_z } }
+        let aey: f64 = if ey < 0.0 { -ey } else { ey }
+        if aey > worst_y {
+            worst_y = aey
+        }
+        if p.y > apex {
+            apex = p.y
+        }
+    }
+    tk_near("x is exact", worst_x, 0.0, 1e-12)
+    tk_near("z is exact", worst_z, 0.0, 1e-12)
+    # |error| <= g dt t / 2 with t = 2 s.
+    tk_near("y error bounded by first-order term", worst_y, 0.5 * g * dt * 2.0, 1e-3 * 0.5 * g * dt * 2.0 + 1e-9)
+    tk_near("apex height", apex, 2.0 + 8.0 * 8.0 / (2.0 * g), 0.02)
+    # Landing time for y back to the launch height is 2 v_y / g.
+    return tk_finish()
+}

@@ -1,0 +1,74 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value, tk_seed, tk_rand, tk_rand_range }
+import physics.math.vec3 { Vec3, vec3, vec3_zero }
+import physics.math.quat { Quat, quat, quat_identity, quat_normalize }
+import physics.shapes { Shape, shape_box, shape_sphere, shape_capsule, shape_plane, shape_heightfield, hf_set, hf_finalize }
+import physics.world { World, world_new, world_step, world_add_body, world_add_static, world_state_hash, world_set_material, world_add_ball_joint, world_add_hinge_joint, world_set_lin_vel, world_pos, world_set_pose }
+
+extern {
+    function printf(fmt: string, v: i64) -> i32
+}
+
+function rand_quat() -> Quat {
+    return quat_normalize(quat(tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0)))
+}
+
+# A mixed scene: terrain, a floor, a pile of shapes and two joint chains.
+function build(nudge: f64) -> World {
+    tk_seed(777)
+    let mut w: World = world_new(256, 64)
+    world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), -2.0), vec3_zero(), quat_identity())
+    let hf: Shape = shape_heightfield(16, 16, 0.5, -4.0, -4.0)
+    for iz in 0 to 16 {
+        for ix in 0 to 16 {
+            hf_set(hf, ix, iz, 0.3 * sin(0.8 * (ix as f64)) * cos(0.6 * (iz as f64)))
+        }
+    }
+    world_add_static(&w, hf_finalize(hf), vec3_zero(), quat_identity())
+    for i in 0 to 90 {
+        let p: Vec3 = vec3(tk_rand_range(-3.0, 3.0), 1.0 + 0.35 * (i as f64), tk_rand_range(-3.0, 3.0))
+        let kind: i32 = i % 3
+        let mut id: i32 = 0
+        if kind == 0 {
+            id = world_add_body(&w, shape_box(0.2, 0.25, 0.3), p, rand_quat(), 20.0)
+        }
+        if kind == 1 {
+            id = world_add_body(&w, shape_sphere(0.25), p, quat_identity(), 20.0)
+        }
+        if kind == 2 {
+            id = world_add_body(&w, shape_capsule(0.15, 0.3), p, rand_quat(), 20.0)
+        }
+        world_set_material(&w, id, 0.5, 0.2)
+    }
+    # Chain of ten boxes hanging from a static anchor, linked by ball joints.
+    let anchor: i32 = world_add_static(&w, shape_sphere(0.1), vec3(6.0, 8.0, 0.0), quat_identity())
+    let mut prev: i32 = anchor
+    for i in 0 to 10 {
+        let link: i32 = world_add_body(&w, shape_box(0.1, 0.25, 0.1), vec3(6.0 + 0.1 * ((i + 1) as f64), 8.0 - 0.5 * (i as f64) - 0.25, 0.0), quat_identity(), 2.0)
+        world_add_ball_joint(&w, prev, link, vec3(6.0 + 0.1 * (i as f64), 8.0 - 0.5 * (i as f64), 0.0))
+        prev = link
+    }
+    if nudge != 0.0 {
+        world_set_pose(&w, 5, vec3(0.0 + nudge, 6.0, 0.0), quat_identity())
+    }
+    return w
+}
+
+function main() -> i32 {
+    let dt: f64 = 1.0 / 120.0
+    let mut a: World = build(0.0)
+    let mut b: World = build(0.0)
+    let mut c: World = build(1.0e-12)
+    let mut mismatches: i32 = 0
+    for step in 0 to 600 {
+        world_step(&a, dt)
+        world_step(&b, dt)
+        world_step(&c, dt)
+        if world_state_hash(&a) != world_state_hash(&b) {
+            mismatches = mismatches + 1
+        }
+    }
+    tk_near("two runs agree at every step (state hash)", mismatches as f64, 0.0, 0.0)
+    tk_check("a 1e-12 perturbation changes the outcome", world_state_hash(&a) != world_state_hash(&c))
+    printf("final state hash %lld\n", world_state_hash(&a))
+    return tk_finish()
+}

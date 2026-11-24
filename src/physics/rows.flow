@@ -1,0 +1,142 @@
+# @module physics.rows
+# Scalar constraint rows. A row couples two bodies through one velocity
+# equation  J v = l . (vB - vA) + rbx . wB - rax . wA.
+# The solver applies a row as a sequential impulse with accumulated impulse
+# clamping, on real velocities and, separately, on pseudo velocities that only
+# move positions (split impulse), so position error never adds energy.
+
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_madd }
+import physics.math.mat3 { mat3_mul_vec }
+import physics.body { Body }
+
+export const ROW_NONE: i32 = 0
+export const ROW_EQUALITY: i32 = 1
+export const ROW_LIMIT: i32 = 2
+
+export struct JRow {
+    l: Vec3,
+    rax: Vec3,
+    rbx: Vec3,
+    eff: f64,
+    gamma: f64,
+    bias: f64,
+    c: f64,
+    imp: f64,
+    pimp: f64,
+    lo: f64,
+    hi: f64,
+    mode: i32
+}
+
+export function row_zero() -> JRow {
+    return JRow {
+        l: vec3_zero(),
+        rax: vec3_zero(),
+        rbx: vec3_zero(),
+        eff: 0.0,
+        gamma: 0.0,
+        bias: 0.0,
+        c: 0.0,
+        imp: 0.0,
+        pimp: 0.0,
+        lo: 0.0,
+        hi: 0.0,
+        mode: ROW_NONE
+    }
+}
+
+# Build a row for bodies a and b. `prev` supplies the accumulated impulse
+# carried over from the previous step (warm start).
+export function row_make(a: ptr<Body>, b: ptr<Body>, l: Vec3, rax: Vec3, rbx: Vec3, c: f64, gamma: f64, bias: f64, lo: f64, hi: f64, mode: i32, prev: JRow) -> JRow {
+    let k: f64 = a.inv_mass + b.inv_mass
+        + vec3_dot(rax, mat3_mul_vec(a.inv_inertia_world, rax))
+        + vec3_dot(rbx, mat3_mul_vec(b.inv_inertia_world, rbx))
+    let mut eff: f64 = 0.0
+    if k + gamma > 1.0e-300 {
+        eff = 1.0 / (k + gamma)
+    }
+    return JRow {
+        l: l,
+        rax: rax,
+        rbx: rbx,
+        eff: eff,
+        gamma: gamma,
+        bias: bias,
+        c: c,
+        imp: prev.imp,
+        pimp: 0.0,
+        lo: lo,
+        hi: hi,
+        mode: mode
+    }
+}
+
+export function row_jv(a: ptr<Body>, b: ptr<Body>, r: ptr<JRow>) -> f64 {
+    return vec3_dot(r.l, vec3_sub(b.lin_vel, a.lin_vel)) + vec3_dot(r.rbx, b.ang_vel) - vec3_dot(r.rax, a.ang_vel)
+}
+
+export function row_jvp(a: ptr<Body>, b: ptr<Body>, r: ptr<JRow>) -> f64 {
+    return vec3_dot(r.l, vec3_sub(b.pseudo_v, a.pseudo_v)) + vec3_dot(r.rbx, b.pseudo_w) - vec3_dot(r.rax, a.pseudo_w)
+}
+
+export function row_apply(a: ptr<Body>, b: ptr<Body>, r: ptr<JRow>, lambda: f64) -> void {
+    a.lin_vel = vec3_madd(a.lin_vel, r.l, -a.inv_mass * lambda)
+    a.ang_vel = vec3_madd(a.ang_vel, mat3_mul_vec(a.inv_inertia_world, r.rax), -lambda)
+    b.lin_vel = vec3_madd(b.lin_vel, r.l, b.inv_mass * lambda)
+    b.ang_vel = vec3_madd(b.ang_vel, mat3_mul_vec(b.inv_inertia_world, r.rbx), lambda)
+}
+
+export function row_apply_p(a: ptr<Body>, b: ptr<Body>, r: ptr<JRow>, lambda: f64) -> void {
+    a.pseudo_v = vec3_madd(a.pseudo_v, r.l, -a.inv_mass * lambda)
+    a.pseudo_w = vec3_madd(a.pseudo_w, mat3_mul_vec(a.inv_inertia_world, r.rax), -lambda)
+    b.pseudo_v = vec3_madd(b.pseudo_v, r.l, b.inv_mass * lambda)
+    b.pseudo_w = vec3_madd(b.pseudo_w, mat3_mul_vec(b.inv_inertia_world, r.rbx), lambda)
+}
+
+# Apply the stored impulse before iterating.
+export function row_warm_start(a: ptr<Body>, b: ptr<Body>, r: ptr<JRow>) -> void {
+    if r.imp != 0.0 {
+        row_apply(a, b, r, r.imp)
+    }
+}
+
+# One Gauss-Seidel update on real velocities.
+export function row_solve(a: ptr<Body>, b: ptr<Body>, r: ptr<JRow>) -> void {
+    let jv: f64 = row_jv(a, b, r)
+    let mut d: f64 = -r.eff * (jv + r.bias + r.gamma * r.imp)
+    let old: f64 = r.imp
+    let mut next: f64 = old + d
+    if next < r.lo {
+        next = r.lo
+    }
+    if next > r.hi {
+        next = r.hi
+    }
+    d = next - old
+    r.imp = next
+    if d != 0.0 {
+        row_apply(a, b, r, d)
+    }
+}
+
+# One update on pseudo velocities, driving the position error r.c to zero.
+export function row_solve_p(a: ptr<Body>, b: ptr<Body>, r: ptr<JRow>, erp_over_h: f64) -> void {
+    if r.mode == ROW_NONE {
+        return
+    }
+    if r.mode == ROW_LIMIT and r.c >= 0.0 {
+        return
+    }
+    let jvp: f64 = row_jvp(a, b, r)
+    let mut d: f64 = -r.eff * (jvp + erp_over_h * r.c)
+    let old: f64 = r.pimp
+    let mut next: f64 = old + d
+    if r.mode == ROW_LIMIT and next < 0.0 {
+        next = 0.0
+    }
+    d = next - old
+    r.pimp = next
+    if d != 0.0 {
+        row_apply_p(a, b, r, d)
+    }
+}

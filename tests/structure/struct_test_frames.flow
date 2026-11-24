@@ -1,0 +1,203 @@
+# Trusses, 3D frames, equilibrium, banded solver and ordering.
+import structure.struct_fem { struct_pi, struct_f64s, struct_check_rel, struct_check_range, struct_check, struct_finish, struct_line, struct_num, struct_lu_solve, struct_abs }
+import structure.struct_fem { StructModel, struct_model_new, struct_add_node, struct_add_frame, struct_add_truss, struct_add_spring, struct_fix, struct_fix_all, struct_load, struct_solve_static, struct_reactions, struct_axial_forces, struct_nfree, struct_bandwidth }
+import structure.struct_fem { StructBand, struct_band_new, struct_band_add, struct_band_get, struct_band_chol, struct_band_solve, struct_band_mul }
+
+function main() -> i32 {
+    let ee: f64 = 200.0e9
+    struct_line("== Triangular truss, nodes A(0,0) B(2,0) C(1,1), pin at A, roller at B, load P = 10 kN down at C")
+    let t: StructModel = struct_model_new(3, 3, 1)
+    let a: i32 = struct_add_node(t, 0.0, 0.0, 0.0)
+    let b: i32 = struct_add_node(t, 2.0, 0.0, 0.0)
+    let c: i32 = struct_add_node(t, 1.0, 1.0, 0.0)
+    let area: f64 = 5.0e-4
+    let ab: i32 = struct_add_truss(t, a, b, ee, area, 7850.0)
+    let ac: i32 = struct_add_truss(t, a, c, ee, area, 7850.0)
+    let bc: i32 = struct_add_truss(t, b, c, ee, area, 7850.0)
+    struct_fix(t, a, 0)
+    struct_fix(t, a, 1)
+    struct_fix(t, a, 2)
+    struct_fix(t, b, 1)
+    struct_fix(t, b, 2)
+    struct_fix(t, c, 2)
+    struct_load(t, c, 1, -10000.0)
+    struct_solve_static(t)
+    let nf: ptr<f64> = struct_f64s(3)
+    struct_axial_forces(t, nf)
+    # Method of joints: AC and BC carry P / (2 sin 45) in compression, AB carries P / 2 in tension.
+    struct_check_rel("bar AC (compression)", nf[ac], -10000.0 / (2.0 * sin(struct_pi() / 4.0)), 1.0e-8)
+    struct_check_rel("bar BC (compression)", nf[bc], -10000.0 / (2.0 * sin(struct_pi() / 4.0)), 1.0e-8)
+    struct_check_rel("bar AB (tension)", nf[ab], 5000.0, 1.0e-8)
+    # Vertical deflection of C by the unit load method: sum N n L / (E A).
+    let s2: f64 = sqrt(2.0)
+    let nn: f64 = 10000.0 / (2.0 * sin(struct_pi() / 4.0))
+    let n1: f64 = 1.0 / (2.0 * sin(struct_pi() / 4.0))
+    let dwork: f64 = (2.0 * nn * n1 * s2 + 5000.0 * 0.5 * 2.0) / (ee * area)
+    struct_check_rel("vertical deflection of C (unit load method)", -t.u[6 * c + 1], dwork, 1.0e-8)
+    let rr: ptr<f64> = struct_f64s(18)
+    struct_reactions(t, rr)
+    struct_check_rel("sum of vertical reactions equals P", rr[1] + rr[6 + 1], 10000.0, 1.0e-8)
+    struct_check_range("horizontal reaction at the pin", struct_abs(rr[0]), 0.0, 1.0e-6)
+
+    struct_line("== Three dimensional L frame, tip load P normal to the plane: delta = P (a^3 + b^3)/(3 E I) + P a b^2 / (G J)")
+    let g: f64 = 80.0e9
+    let d: f64 = 0.04
+    let ii: f64 = struct_pi() * d * d * d * d / 64.0
+    let jj: f64 = 2.0 * ii
+    let aa: f64 = struct_pi() * d * d / 4.0
+    let la: f64 = 1.2
+    let lb: f64 = 0.7
+    let nseg: i32 = 6
+    let fr: StructModel = struct_model_new(2 * nseg + 2, 2 * nseg + 2, 1)
+    for k in 0 to (nseg + 1) {
+        struct_add_node(fr, la * (k as f64) / (nseg as f64), 0.0, 0.0)
+    }
+    for k in 1 to (nseg + 1) {
+        struct_add_node(fr, la, lb * (k as f64) / (nseg as f64), 0.0)
+    }
+    for k in 0 to nseg {
+        struct_add_frame(fr, k, k + 1, 210.0e9, g, aa, ii, ii, jj, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    }
+    struct_add_frame(fr, nseg, nseg + 1, 210.0e9, g, aa, ii, ii, jj, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    for k in 1 to nseg {
+        struct_add_frame(fr, nseg + k, nseg + k + 1, 210.0e9, g, aa, ii, ii, jj, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    }
+    struct_fix_all(fr, 0)
+    struct_load(fr, 2 * nseg, 2, -1000.0)
+    struct_solve_static(fr)
+    let wantl: f64 = 1000.0 * (la * la * la + lb * lb * lb) / (3.0 * 210.0e9 * ii) + 1000.0 * la * lb * lb / (g * jj)
+    struct_check_rel("L frame tip deflection (bending plus torsion of the first arm)", -fr.u[6 * (2 * nseg) + 2], wantl, 1.0e-6)
+    let rr2: ptr<f64> = struct_f64s(6 * (2 * nseg + 2))
+    struct_reactions(fr, rr2)
+    struct_check_rel("root vertical reaction", rr2[2], 1000.0, 1.0e-8)
+    struct_check_rel("root torque reaction equals P b", rr2[3], 1000.0 * lb, 1.0e-8)
+    struct_check_rel("root bending reaction equals P a", rr2[4], -1000.0 * la, 1.0e-8)
+
+    struct_line("== Plane frame: portal, horizontal load, sway stiffness of two fixed columns 12 E I / h^3 each (rigid beam and rigid axial limit)")
+    let h: f64 = 3.0
+    let w: f64 = 4.0
+    let pf: StructModel = struct_model_new(4, 4, 1)
+    let n0: i32 = struct_add_node(pf, 0.0, 0.0, 0.0)
+    let n1b: i32 = struct_add_node(pf, 0.0, h, 0.0)
+    let n2: i32 = struct_add_node(pf, w, h, 0.0)
+    let n3: i32 = struct_add_node(pf, w, 0.0, 0.0)
+    let ic: f64 = 8.0e-5
+    let ib: f64 = 8.0e-1
+    struct_add_frame(pf, n0, n1b, 210.0e9, g, 100.0, ic, ic, 2.0 * ic, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    struct_add_frame(pf, n1b, n2, 210.0e9, g, 100.0, ib, ib, 2.0 * ib, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    struct_add_frame(pf, n3, n2, 210.0e9, g, 100.0, ic, ic, 2.0 * ic, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    struct_fix_all(pf, n0)
+    struct_fix_all(pf, n3)
+    for nd in 0 to 4 {
+        struct_fix(pf, nd, 2)
+        struct_fix(pf, nd, 3)
+        struct_fix(pf, nd, 4)
+    }
+    struct_load(pf, n1b, 0, 10000.0)
+    struct_solve_static(pf)
+    struct_check_rel("sway of the stiff-beam portal, 2 x 12 E I / h^3", pf.u[6 * n1b], 10000.0 / (2.0 * 12.0 * 210.0e9 * ic / (h * h * h)), 0.1)
+
+    struct_line("== Spring elements: two springs in series between a fixed node and a loaded node")
+    let sm: StructModel = struct_model_new(3, 1, 4)
+    let s0: i32 = struct_add_node(sm, 0.0, 0.0, 0.0)
+    let s1: i32 = struct_add_node(sm, 1.0, 0.0, 0.0)
+    let s2n: i32 = struct_add_node(sm, 2.0, 0.0, 0.0)
+    struct_add_spring(sm, s0, 0, -1, 0, 1.0e6)
+    struct_add_spring(sm, s0, 0, s1, 0, 2.0e6)
+    struct_add_spring(sm, s1, 0, s2n, 0, 3.0e6)
+    for nd in 0 to 3 {
+        for dd in 1 to 6 {
+            struct_fix(sm, nd, dd)
+        }
+    }
+    struct_load(sm, s2n, 0, 1000.0)
+    struct_solve_static(sm)
+    # node s0 is held by a ground spring 1e6 and the chain s0 - s1 - s2 hangs off it: u2 = F (1/k0 + 1/k1 + 1/k2)
+    struct_check_rel("series spring deflection", sm.u[6 * s2n], 1000.0 * (1.0 / 1.0e6 + 1.0 / 2.0e6 + 1.0 / 3.0e6), 1.0e-8)
+
+    struct_line("== Banded Cholesky against dense LU on a random banded SPD matrix (n 60, bandwidth 6)")
+    let n: i32 = 60
+    let bwd: i32 = 6
+    let bm: StructBand = struct_band_new(n, bwd)
+    let dm: ptr<f64> = struct_f64s(n * n)
+    let mut seed: f64 = 0.37
+    for i in 0 to n {
+        for j in 0 to (i + 1) {
+            if i - j <= bwd {
+                seed = seed * 3.7 - 1.0 * (((seed * 3.7) as i32) as f64)
+                let v: f64 = seed - 0.5
+                struct_band_add(bm, i, j, v)
+                dm[i * n + j] = v
+                dm[j * n + i] = v
+            }
+        }
+    }
+    for i in 0 to n {
+        struct_band_add(bm, i, i, 4.0)
+        dm[i * n + i] = dm[i * n + i] + 4.0
+    }
+    let rhs: ptr<f64> = struct_f64s(n)
+    let rhs2: ptr<f64> = struct_f64s(n)
+    for i in 0 to n {
+        rhs[i] = 1.0 + 0.1 * (i as f64)
+        rhs2[i] = rhs[i]
+    }
+    let bx: ptr<f64> = struct_f64s(n)
+    for i in 0 to n {
+        bx[i] = rhs[i]
+    }
+    let orig: StructBand = bm
+    let res0: ptr<f64> = struct_f64s(n)
+    let chk: i32 = struct_band_chol(bm)
+    struct_check("banded Cholesky succeeds", chk == 0)
+    struct_band_solve(bm, bx)
+    struct_lu_solve(n, dm, rhs2)
+    let mut worst: f64 = 0.0
+    for i in 0 to n {
+        let e: f64 = struct_abs(bx[i] - rhs2[i])
+        if e > worst {
+            worst = e
+        }
+    }
+    struct_num("max |x_banded - x_dense|", worst)
+    struct_check_range("banded and dense solutions agree", worst, 0.0, 1.0e-10)
+
+    struct_line("== Reverse Cuthill-McKee: a 40 element beam with scrambled node numbers")
+    let sc: StructModel = struct_model_new(41, 40, 1)
+    for k in 0 to 41 {
+        # node k is placed at position (k * 17) mod 41, a permutation of 0..40
+        let pos: i32 = (k * 17) % 41
+        struct_add_node(sc, (pos as f64) * 0.025, 0.0, 0.0)
+    }
+    # node with position p has index k where (k * 17) mod 41 = p; link neighbours by position
+    for p in 0 to 40 {
+        let mut ka: i32 = 0
+        let mut kb: i32 = 0
+        for k in 0 to 41 {
+            if (k * 17) % 41 == p {
+                ka = k
+            }
+            if (k * 17) % 41 == p + 1 {
+                kb = k
+            }
+        }
+        struct_add_frame(sc, ka, kb, 210.0e9, g, 1.0e-4, 1.0e-9, 1.0e-9, 2.0e-9, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    }
+    let mut kroot: i32 = 0
+    let mut ktip: i32 = 0
+    for k in 0 to 41 {
+        if (k * 17) % 41 == 0 {
+            kroot = k
+        }
+        if (k * 17) % 41 == 40 {
+            ktip = k
+        }
+    }
+    struct_fix_all(sc, kroot)
+    struct_load(sc, ktip, 2, -100.0)
+    struct_solve_static(sc)
+    struct_num("half bandwidth after ordering", struct_bandwidth(sc) as f64)
+    struct_check_range("bandwidth is that of a chain (at most 12)", struct_bandwidth(sc) as f64, 1.0, 12.0)
+    struct_check_rel("scrambled beam tip deflection equals P L^3 / 3 E I", -sc.u[6 * ktip + 2], 100.0 * 1.0 / (3.0 * 210.0e9 * 1.0e-9), 1.0e-6)
+    return struct_finish()
+}

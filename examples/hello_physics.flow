@@ -1,0 +1,21 @@
+# A box dropped on a floor. Prints its height each half second until it rests.
+#   flow run examples/hello_physics.flow
+
+import physics.math.vec3 { Vec3, vec3, vec3_zero }
+import physics.math.quat { quat_identity }
+import physics.shapes { shape_box, shape_plane }
+import physics.world { World, world_new, world_add_body, world_add_static, world_step_frame, world_pos, world_is_sleeping }
+
+function main() -> i32 {
+    let mut w: World = world_new(8, 0)
+    let floor: i32 = world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    let box: i32 = world_add_body(&w, shape_box(0.5, 0.5, 0.5), vec3(0.0, 3.0, 0.0), quat_identity(), 400.0)
+    for frame in 0 to 180 {
+        world_step_frame(&w, 1.0 / 60.0, 4)
+        if frame % 30 == 29 {
+            let p: Vec3 = world_pos(&w, box)
+            println("t", ((frame + 1) as f64) / 60.0, "s  height", p.y, "m")
+        }
+    }
+    return if world_is_sleeping(&w, box) { 0 } else { 1 }
+}

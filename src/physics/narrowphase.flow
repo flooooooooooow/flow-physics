@@ -1,0 +1,561 @@
+# @module physics.narrowphase
+# Contact generation for every pair of shape kinds.
+#
+# collide(sa, ta, sb, tb) returns a Manifold whose normal points from A to B.
+# Shapes only produce contacts where they overlap (depth > 0). Plane and
+# heightfield shapes are static; two of them never collide.
+#
+# Coverage:
+#   sphere     sphere, box, capsule, plane, heightfield
+#   box        box (SAT and face clipping), capsule, plane, heightfield
+#   capsule    capsule, plane, heightfield
+# Box and capsule contacts against a heightfield are found by sampling
+# points on the shape, so thin features of the terrain between samples are
+# not seen. Sphere against heightfield tests every triangle under the sphere.
+
+import physics.math.scalar { clampf, absf, minf, maxf }
+import physics.math.vec3 { Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_madd, vec3_neg, vec3_length, vec3_length2, vec3_normalize, vec3_zero, vec3_lerp }
+import physics.math.quat { Quat, quat_rotate, quat_inv_rotate }
+import physics.math.transform { Transform, transform_apply, transform_inv_apply, transform_apply_dir, transform_inv_apply_dir }
+import physics.shapes { Shape, SHAPE_SPHERE, SHAPE_BOX, SHAPE_CAPSULE, SHAPE_PLANE, SHAPE_HEIGHTFIELD, hf_get, hf_height, hf_normal, hf_cell_index }
+import physics.contact { ContactPoint, Manifold, PointBuf, contact_point, manifold_empty, manifold_one, manifold_flip, pointbuf_new, pointbuf_add, manifold_from_points }
+import physics.geometry { segment_closest_t, segment_segment_closest, SegPair, triangle_closest_point, box_clamp }
+import physics.boxbox { collide_box_box }
+
+export struct PlaneW {
+    n: Vec3,
+    d: f64
+}
+
+# The plane of shape s in world space: dot(n, x) = d, solid below.
+export function plane_world(s: Shape, t: Transform) -> PlaneW {
+    let nw: Vec3 = quat_rotate(t.rot, s.normal)
+    return PlaneW { n: nw, d: s.offset + vec3_dot(nw, t.pos) }
+}
+
+export function capsule_end(s: Shape, t: Transform, sign: f64) -> Vec3 {
+    return transform_apply(t, vec3(0.0, sign * s.half_height, 0.0))
+}
+
+# Box corner i in world space. Bit 0 is x, bit 1 is y, bit 2 is z.
+export function box_corner(s: Shape, t: Transform, i: i32) -> Vec3 {
+    let sx: f64 = if (i & 1) == 1 { 1.0 } else { -1.0 }
+    let sy: f64 = if (i & 2) == 2 { 1.0 } else { -1.0 }
+    let sz: f64 = if (i & 4) == 4 { 1.0 } else { -1.0 }
+    return transform_apply(t, vec3(sx * s.half.x, sy * s.half.y, sz * s.half.z))
+}
+
+# ---------------------------------------------------------------------------
+# Spheres
+# ---------------------------------------------------------------------------
+
+# Two spheres, or any pair reduced to two spheres. ca, cb are centres.
+function sphere_sphere_points(ca: Vec3, ra: f64, cb: Vec3, rb: f64, id: i32) -> Manifold {
+    let d: Vec3 = vec3_sub(cb, ca)
+    let dist2: f64 = vec3_length2(d)
+    let rs: f64 = ra + rb
+    if dist2 >= rs * rs {
+        return manifold_empty()
+    }
+    let dist: f64 = sqrt(dist2)
+    let mut n: Vec3 = vec3(0.0, 1.0, 0.0)
+    if dist > 1.0e-12 {
+        n = vec3_scale(d, 1.0 / dist)
+    }
+    let depth: f64 = rs - dist
+    let pos: Vec3 = vec3_madd(ca, n, ra - 0.5 * depth)
+    return manifold_one(n, contact_point(pos, depth, id))
+}
+
+function sphere_plane(r: f64, c: Vec3, pl: PlaneW) -> Manifold {
+    let dist: f64 = vec3_dot(pl.n, c) - pl.d
+    if dist >= r {
+        return manifold_empty()
+    }
+    let pos: Vec3 = vec3_madd(c, pl.n, -0.5 * (r + dist))
+    return manifold_one(vec3_neg(pl.n), contact_point(pos, r - dist, 0))
+}
+
+export struct BoxHit {
+    hit: bool,
+    n: Vec3,
+    depth: f64,
+    pt: Vec3
+}
+
+# Sphere (centre c, radius r) against a box. The normal points from the box
+# to the sphere; pt is the box surface point nearest the centre.
+export function sphere_vs_box(c: Vec3, r: f64, tb: Transform, h: Vec3) -> BoxHit {
+    let none: BoxHit = BoxHit { hit: false, n: vec3(0.0, 1.0, 0.0), depth: 0.0, pt: vec3_zero() }
+    let lc: Vec3 = transform_inv_apply(tb, c)
+    let q: Vec3 = box_clamp(lc, h)
+    let d: Vec3 = vec3_sub(lc, q)
+    let d2: f64 = vec3_length2(d)
+    if d2 > 1.0e-24 {
+        if d2 >= r * r {
+            return none
+        }
+        let dist: f64 = sqrt(d2)
+        let nl: Vec3 = vec3_scale(d, 1.0 / dist)
+        return BoxHit {
+            hit: true,
+            n: transform_apply_dir(tb, nl),
+            depth: r - dist,
+            pt: transform_apply(tb, q)
+        }
+    }
+    # Centre inside the box: leave through the nearest face.
+    let gx: f64 = h.x - absf(lc.x)
+    let gy: f64 = h.y - absf(lc.y)
+    let gz: f64 = h.z - absf(lc.z)
+    let mut nl: Vec3 = vec3(if lc.x < 0.0 { -1.0 } else { 1.0 }, 0.0, 0.0)
+    let mut gap: f64 = gx
+    let mut surf: Vec3 = vec3(nl.x * h.x, lc.y, lc.z)
+    if gy < gap {
+        nl = vec3(0.0, if lc.y < 0.0 { -1.0 } else { 1.0 }, 0.0)
+        gap = gy
+        surf = vec3(lc.x, nl.y * h.y, lc.z)
+    }
+    if gz < gap {
+        nl = vec3(0.0, 0.0, if lc.z < 0.0 { -1.0 } else { 1.0 })
+        gap = gz
+        surf = vec3(lc.x, lc.y, nl.z * h.z)
+    }
+    return BoxHit {
+        hit: true,
+        n: transform_apply_dir(tb, nl),
+        depth: r + gap,
+        pt: transform_apply(tb, surf)
+    }
+}
+
+# Contact point for a sphere hit, halfway between the two surfaces.
+function box_hit_pos(hit: BoxHit, c: Vec3, r: f64) -> Vec3 {
+    let sphere_pt: Vec3 = vec3_madd(c, hit.n, -r)
+    return vec3_scale(vec3_add(hit.pt, sphere_pt), 0.5)
+}
+
+function sphere_box(c: Vec3, r: f64, tb: Transform, h: Vec3) -> Manifold {
+    let hit: BoxHit = sphere_vs_box(c, r, tb, h)
+    if !hit.hit {
+        return manifold_empty()
+    }
+    return manifold_one(vec3_neg(hit.n), contact_point(box_hit_pos(hit, c, r), hit.depth, 0))
+}
+
+function sphere_capsule(sa: Shape, ta: Transform, sb: Shape, tb: Transform) -> Manifold {
+    let p0: Vec3 = capsule_end(sb, tb, -1.0)
+    let p1: Vec3 = capsule_end(sb, tb, 1.0)
+    let t: f64 = segment_closest_t(ta.pos, p0, p1)
+    let q: Vec3 = vec3_lerp(p0, p1, t)
+    return sphere_sphere_points(ta.pos, sa.radius, q, sb.radius, 0)
+}
+
+export struct HfHit {
+    hit: bool,
+    n: Vec3,
+    depth: f64,
+    pt: Vec3,
+    id: i32
+}
+
+function hf_none() -> HfHit {
+    return HfHit { hit: false, n: vec3(0.0, 1.0, 0.0), depth: 0.0, pt: vec3_zero(), id: 0 }
+}
+
+# Local vertex of grid node (ix, iz).
+function hf_vertex(s: Shape, ix: i32, iz: i32) -> Vec3 {
+    return vec3(s.hf_ox + (ix as f64) * s.hf_cell, hf_get(s, ix, iz), s.hf_oz + (iz as f64) * s.hf_cell)
+}
+
+# Sphere against every triangle under it; keeps the deepest contact. The
+# normal points from the terrain to the sphere.
+export function sphere_vs_heightfield(c: Vec3, r: f64, hs: Shape, th: Transform) -> HfHit {
+    let lc: Vec3 = transform_inv_apply(th, c)
+    let x1: f64 = hs.hf_ox + ((hs.hf_nx - 1) as f64) * hs.hf_cell
+    let z1: f64 = hs.hf_oz + ((hs.hf_nz - 1) as f64) * hs.hf_cell
+    if lc.x + r < hs.hf_ox or lc.x - r > x1 or lc.z + r < hs.hf_oz or lc.z - r > z1 {
+        return hf_none()
+    }
+    if lc.y - r > hs.hf_ymax or lc.y + r < hs.hf_ymin - 1.0e6 {
+        return hf_none()
+    }
+    let ix0: i32 = hf_cell_index(lc.x - r, hs.hf_ox, hs.hf_cell, hs.hf_nx)
+    let ix1: i32 = hf_cell_index(lc.x + r, hs.hf_ox, hs.hf_cell, hs.hf_nx)
+    let iz0: i32 = hf_cell_index(lc.z - r, hs.hf_oz, hs.hf_cell, hs.hf_nz)
+    let iz1: i32 = hf_cell_index(lc.z + r, hs.hf_oz, hs.hf_cell, hs.hf_nz)
+    let mut best: f64 = 0.0
+    let mut bn: Vec3 = vec3(0.0, 1.0, 0.0)
+    let mut bq: Vec3 = vec3_zero()
+    let mut bid: i32 = 0
+    let mut found: bool = false
+    for iz in iz0 to iz1 + 1 {
+        for ix in ix0 to ix1 + 1 {
+            let v00: Vec3 = hf_vertex(hs, ix, iz)
+            let v10: Vec3 = hf_vertex(hs, ix + 1, iz)
+            let v01: Vec3 = hf_vertex(hs, ix, iz + 1)
+            let v11: Vec3 = hf_vertex(hs, ix + 1, iz + 1)
+            for tri in 0 to 2 {
+                let mut a: Vec3 = v00
+                let mut b: Vec3 = v10
+                let mut cc: Vec3 = v11
+                let mut tn: Vec3 = vec3_normalize(vec3_cross(vec3_sub(v11, v00), vec3_sub(v10, v00)))
+                if tri == 1 {
+                    b = v11
+                    cc = v01
+                    tn = vec3_normalize(vec3_cross(vec3_sub(v01, v00), vec3_sub(v11, v00)))
+                }
+                let q: Vec3 = triangle_closest_point(lc, a, b, cc)
+                let diff: Vec3 = vec3_sub(lc, q)
+                let d2: f64 = vec3_length2(diff)
+                if d2 < r * r {
+                    let dist: f64 = sqrt(d2)
+                    let mut n: Vec3 = tn
+                    let mut depth: f64 = r
+                    if dist > 1.0e-9 {
+                        n = vec3_scale(diff, 1.0 / dist)
+                        depth = r - dist
+                        if vec3_dot(n, tn) < 0.0 {
+                            n = tn
+                            depth = r + dist
+                        }
+                    }
+                    if !found or depth > best {
+                        found = true
+                        best = depth
+                        bn = n
+                        bq = q
+                        bid = (iz * hs.hf_nx + ix) * 2 + tri
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        return hf_none()
+    }
+    return HfHit {
+        hit: true,
+        n: transform_apply_dir(th, bn),
+        depth: best,
+        pt: transform_apply(th, bq),
+        id: bid
+    }
+}
+
+function sphere_heightfield(r: f64, c: Vec3, hs: Shape, th: Transform) -> Manifold {
+    let h: HfHit = sphere_vs_heightfield(c, r, hs, th)
+    if !h.hit {
+        return manifold_empty()
+    }
+    let sphere_pt: Vec3 = vec3_madd(c, h.n, -r)
+    let pos: Vec3 = vec3_scale(vec3_add(h.pt, sphere_pt), 0.5)
+    return manifold_one(vec3_neg(h.n), contact_point(pos, h.depth, h.id))
+}
+
+# ---------------------------------------------------------------------------
+# Boxes
+# ---------------------------------------------------------------------------
+
+# Up to four of the box corners that lie below the plane.
+function box_plane(sa: Shape, ta: Transform, pl: PlaneW) -> Manifold {
+    let mut buf: PointBuf = pointbuf_new()
+    for i in 0 to 8 {
+        let p: Vec3 = box_corner(sa, ta, i)
+        let dist: f64 = vec3_dot(pl.n, p) - pl.d
+        if dist < 0.0 {
+            pointbuf_add(&buf, contact_point(vec3_madd(p, pl.n, -0.5 * dist), -dist, i))
+        }
+    }
+    if buf.n == 0 {
+        return manifold_empty()
+    }
+    return manifold_from_points(vec3_neg(pl.n), buf)
+}
+
+function box_capsule(sa: Shape, ta: Transform, sb: Shape, tb: Transform) -> Manifold {
+    let p0: Vec3 = capsule_end(sb, tb, -1.0)
+    let p1: Vec3 = capsule_end(sb, tb, 1.0)
+    let l0: Vec3 = transform_inv_apply(ta, p0)
+    let l1: Vec3 = transform_inv_apply(ta, p1)
+    # Distance from the box to a point moving along the segment is convex in
+    # the parameter, so a ternary search finds the closest approach.
+    let mut lo: f64 = 0.0
+    let mut hi: f64 = 1.0
+    for it in 0 to 50 {
+        let m1: f64 = lo + (hi - lo) / 3.0
+        let m2: f64 = hi - (hi - lo) / 3.0
+        let f1: f64 = vec3_length2(vec3_sub(vec3_lerp(l0, l1, m1), box_clamp(vec3_lerp(l0, l1, m1), sa.half)))
+        let f2: f64 = vec3_length2(vec3_sub(vec3_lerp(l0, l1, m2), box_clamp(vec3_lerp(l0, l1, m2), sa.half)))
+        if f1 < f2 {
+            hi = m2
+        } else {
+            lo = m1
+        }
+    }
+    let tstar: f64 = 0.5 * (lo + hi)
+    let r: f64 = sb.radius
+    let c0: Vec3 = vec3_lerp(p0, p1, tstar)
+    let main: BoxHit = sphere_vs_box(c0, r, ta, sa.half)
+    if !main.hit {
+        return manifold_empty()
+    }
+    let mut buf: PointBuf = pointbuf_new()
+    pointbuf_add(&buf, contact_point(box_hit_pos(main, c0, r), main.depth, 2))
+    let e0: BoxHit = sphere_vs_box(p0, r, ta, sa.half)
+    if e0.hit and tstar > 1.0e-6 and vec3_dot(e0.n, main.n) > 0.9 {
+        pointbuf_add(&buf, contact_point(box_hit_pos(e0, p0, r), e0.depth, 0))
+    }
+    let e1: BoxHit = sphere_vs_box(p1, r, ta, sa.half)
+    if e1.hit and tstar < 1.0 - 1.0e-6 and vec3_dot(e1.n, main.n) > 0.9 {
+        pointbuf_add(&buf, contact_point(box_hit_pos(e1, p1, r), e1.depth, 1))
+    }
+    return manifold_from_points(main.n, buf)
+}
+
+# Box against terrain: sample the corners and edge midpoints.
+function box_heightfield(sa: Shape, ta: Transform, hs: Shape, th: Transform) -> Manifold {
+    let mut pts: array<Vec3, 20> = [vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero(), vec3_zero()]
+    let mut np: i32 = 0
+    for i in 0 to 8 {
+        pts[np] = box_corner(sa, ta, i)
+        np = np + 1
+    }
+    # Edge midpoints: axis k is zero, the other two are corners of the face.
+    for k in 0 to 3 {
+        for s in 0 to 4 {
+            let a: f64 = if (s & 1) == 1 { 1.0 } else { -1.0 }
+            let b: f64 = if (s & 2) == 2 { 1.0 } else { -1.0 }
+            let mut lp: Vec3 = vec3_zero()
+            if k == 0 {
+                lp = vec3(0.0, a * sa.half.y, b * sa.half.z)
+            }
+            if k == 1 {
+                lp = vec3(a * sa.half.x, 0.0, b * sa.half.z)
+            }
+            if k == 2 {
+                lp = vec3(a * sa.half.x, b * sa.half.y, 0.0)
+            }
+            pts[np] = transform_apply(ta, lp)
+            np = np + 1
+        }
+    }
+    return points_vs_heightfield(pts, np, hs, th)
+}
+
+# Contacts of a set of sample points against the terrain. The deepest point
+# fixes the normal; the other depths are measured along it.
+function points_vs_heightfield(pts: array<Vec3, 20>, np: i32, hs: Shape, th: Transform) -> Manifold {
+    let x1: f64 = hs.hf_ox + ((hs.hf_nx - 1) as f64) * hs.hf_cell
+    let z1: f64 = hs.hf_oz + ((hs.hf_nz - 1) as f64) * hs.hf_cell
+    let mut best: f64 = 0.0
+    let mut bn: Vec3 = vec3(0.0, 1.0, 0.0)
+    let mut found: bool = false
+    for i in 0 to np {
+        let lp: Vec3 = transform_inv_apply(th, pts[i])
+        if lp.x >= hs.hf_ox and lp.x <= x1 and lp.z >= hs.hf_oz and lp.z <= z1 {
+            let nl: Vec3 = hf_normal(hs, lp.x, lp.z)
+            let gap: f64 = (hf_height(hs, lp.x, lp.z) - lp.y) * nl.y
+            if gap > best {
+                best = gap
+                bn = nl
+                found = true
+            }
+        }
+    }
+    if !found {
+        return manifold_empty()
+    }
+    let nw: Vec3 = transform_apply_dir(th, bn)
+    let mut buf: PointBuf = pointbuf_new()
+    for i in 0 to np {
+        let lp: Vec3 = transform_inv_apply(th, pts[i])
+        if lp.x >= hs.hf_ox and lp.x <= x1 and lp.z >= hs.hf_oz and lp.z <= z1 {
+            let depth: f64 = (hf_height(hs, lp.x, lp.z) - lp.y) * bn.y
+            if depth > 0.0 {
+                pointbuf_add(&buf, contact_point(vec3_madd(pts[i], nw, 0.5 * depth), depth, i))
+            }
+        }
+    }
+    if buf.n == 0 {
+        return manifold_empty()
+    }
+    return manifold_from_points(vec3_neg(nw), buf)
+}
+
+# ---------------------------------------------------------------------------
+# Capsules
+# ---------------------------------------------------------------------------
+
+function capsule_plane(sa: Shape, ta: Transform, pl: PlaneW) -> Manifold {
+    let mut buf: PointBuf = pointbuf_new()
+    for i in 0 to 2 {
+        let sgn: f64 = if i == 0 { -1.0 } else { 1.0 }
+        let p: Vec3 = capsule_end(sa, ta, sgn)
+        let dist: f64 = vec3_dot(pl.n, p) - pl.d
+        if dist < sa.radius {
+            pointbuf_add(&buf, contact_point(vec3_madd(p, pl.n, -0.5 * (sa.radius + dist)), sa.radius - dist, i))
+        }
+    }
+    if buf.n == 0 {
+        return manifold_empty()
+    }
+    return manifold_from_points(vec3_neg(pl.n), buf)
+}
+
+function capsule_capsule(sa: Shape, ta: Transform, sb: Shape, tb: Transform) -> Manifold {
+    let p0: Vec3 = capsule_end(sa, ta, -1.0)
+    let p1: Vec3 = capsule_end(sa, ta, 1.0)
+    let q0: Vec3 = capsule_end(sb, tb, -1.0)
+    let q1: Vec3 = capsule_end(sb, tb, 1.0)
+    let sp: SegPair = segment_segment_closest(p0, p1, q0, q1)
+    let ca: Vec3 = vec3_lerp(p0, p1, sp.s)
+    let cb: Vec3 = vec3_lerp(q0, q1, sp.t)
+    let rs: f64 = sa.radius + sb.radius
+    let d: Vec3 = vec3_sub(cb, ca)
+    let dist2: f64 = vec3_length2(d)
+    if dist2 >= rs * rs {
+        return manifold_empty()
+    }
+    let dist: f64 = sqrt(dist2)
+    let da: Vec3 = vec3_sub(p1, p0)
+    let db: Vec3 = vec3_sub(q1, q0)
+    let mut n: Vec3 = vec3(0.0, 1.0, 0.0)
+    if dist > 1.0e-12 {
+        n = vec3_scale(d, 1.0 / dist)
+    } else {
+        let cr: Vec3 = vec3_cross(da, db)
+        if vec3_length2(cr) > 1.0e-18 {
+            n = vec3_normalize(cr)
+        } else {
+            n = vec3_normalize(vec3_cross(da, vec3(1.0, 0.0, 0.0)))
+            if vec3_length2(n) < 0.5 {
+                n = vec3_normalize(vec3_cross(da, vec3(0.0, 1.0, 0.0)))
+            }
+        }
+    }
+    let la2: f64 = vec3_dot(da, da)
+    let lb2: f64 = vec3_dot(db, db)
+    let cr2: f64 = vec3_length2(vec3_cross(da, db))
+    if cr2 > 1.0e-8 * la2 * lb2 or la2 < 1.0e-18 or lb2 < 1.0e-18 {
+        let pos: Vec3 = vec3_madd(ca, n, sa.radius - 0.5 * (rs - dist))
+        return manifold_one(n, contact_point(pos, rs - dist, 0))
+    }
+    # Parallel segments: clip B onto the extent of A and emit both ends.
+    let la: f64 = sqrt(la2)
+    let ua: Vec3 = vec3_scale(da, 1.0 / la)
+    let s0: f64 = vec3_dot(vec3_sub(q0, p0), ua)
+    let s1: f64 = vec3_dot(vec3_sub(q1, p0), ua)
+    let lo: f64 = maxf(0.0, minf(s0, s1))
+    let hi: f64 = minf(la, maxf(s0, s1))
+    if lo >= hi {
+        let pos: Vec3 = vec3_madd(ca, n, sa.radius - 0.5 * (rs - dist))
+        return manifold_one(n, contact_point(pos, rs - dist, 0))
+    }
+    let mut m: Manifold = manifold_empty()
+    m.normal = n
+    for k in 0 to 2 {
+        let s: f64 = if k == 0 { lo } else { hi }
+        let pa: Vec3 = vec3_madd(p0, ua, s)
+        let tb2: f64 = segment_closest_t(pa, q0, q1)
+        let pb: Vec3 = vec3_lerp(q0, q1, tb2)
+        let sep: f64 = vec3_dot(n, vec3_sub(pb, pa))
+        let depth: f64 = rs - sep
+        if depth > 0.0 {
+            m.pts[m.n] = contact_point(vec3_madd(pa, n, sa.radius - 0.5 * depth), depth, k)
+            m.n = m.n + 1
+        }
+    }
+    return m
+}
+
+function capsule_heightfield(sa: Shape, ta: Transform, hs: Shape, th: Transform) -> Manifold {
+    let p0: Vec3 = capsule_end(sa, ta, -1.0)
+    let p1: Vec3 = capsule_end(sa, ta, 1.0)
+    # Depth-weighted mean normal of the samples that touch, so the contact
+    # normal varies smoothly as the capsule rocks over uneven ground.
+    let mut nsum: Vec3 = vec3_zero()
+    for i in 0 to 9 {
+        let c: Vec3 = vec3_lerp(p0, p1, (i as f64) / 8.0)
+        let h: HfHit = sphere_vs_heightfield(c, sa.radius, hs, th)
+        if h.hit {
+            nsum = vec3_madd(nsum, h.n, h.depth)
+        }
+    }
+    if vec3_length2(nsum) < 1.0e-24 {
+        return manifold_empty()
+    }
+    let bn: Vec3 = vec3_normalize(nsum)
+    let mut buf: PointBuf = pointbuf_new()
+    for i in 0 to 9 {
+        let c: Vec3 = vec3_lerp(p0, p1, (i as f64) / 8.0)
+        let h: HfHit = sphere_vs_heightfield(c, sa.radius, hs, th)
+        if h.hit {
+            let depth: f64 = h.depth * vec3_dot(h.n, bn)
+            if depth > 0.0 {
+                let sphere_pt: Vec3 = vec3_madd(c, h.n, -sa.radius)
+                let pos: Vec3 = vec3_scale(vec3_add(h.pt, sphere_pt), 0.5)
+                pointbuf_add(&buf, contact_point(pos, depth, i))
+            }
+        }
+    }
+    if buf.n == 0 {
+        return manifold_empty()
+    }
+    return manifold_from_points(vec3_neg(bn), buf)
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+function collide_ordered(sa: Shape, ta: Transform, sb: Shape, tb: Transform) -> Manifold {
+    let ka: i32 = sa.kind
+    let kb: i32 = sb.kind
+    if ka == SHAPE_SPHERE {
+        if kb == SHAPE_SPHERE {
+            return sphere_sphere_points(ta.pos, sa.radius, tb.pos, sb.radius, 0)
+        }
+        if kb == SHAPE_BOX {
+            return sphere_box(ta.pos, sa.radius, tb, sb.half)
+        }
+        if kb == SHAPE_CAPSULE {
+            return sphere_capsule(sa, ta, sb, tb)
+        }
+        if kb == SHAPE_PLANE {
+            return sphere_plane(sa.radius, ta.pos, plane_world(sb, tb))
+        }
+        return sphere_heightfield(sa.radius, ta.pos, sb, tb)
+    }
+    if ka == SHAPE_BOX {
+        if kb == SHAPE_BOX {
+            return collide_box_box(sa.half, ta, sb.half, tb)
+        }
+        if kb == SHAPE_CAPSULE {
+            return box_capsule(sa, ta, sb, tb)
+        }
+        if kb == SHAPE_PLANE {
+            return box_plane(sa, ta, plane_world(sb, tb))
+        }
+        return box_heightfield(sa, ta, sb, tb)
+    }
+    if ka == SHAPE_CAPSULE {
+        if kb == SHAPE_CAPSULE {
+            return capsule_capsule(sa, ta, sb, tb)
+        }
+        if kb == SHAPE_PLANE {
+            return capsule_plane(sa, ta, plane_world(sb, tb))
+        }
+        return capsule_heightfield(sa, ta, sb, tb)
+    }
+    return manifold_empty()
+}
+
+# Contacts between shape A at transform ta and shape B at transform tb. The
+# normal points from A to B.
+export function collide(sa: Shape, ta: Transform, sb: Shape, tb: Transform) -> Manifold {
+    if sa.kind <= sb.kind {
+        return collide_ordered(sa, ta, sb, tb)
+    }
+    return manifold_flip(collide_ordered(sb, tb, sa, ta))
+}

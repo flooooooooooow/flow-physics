@@ -1,0 +1,67 @@
+# The shell does not explode on a hard hit. Wall hits at 90 and 130 km/h with the step of the model: every node
+# position finite, largest node speed under 150 m/s, plastic work at most the kinetic energy. The critical step is
+# printed (the Gershgorin bound of the solver, the contact penalty bound, and the step used). A second model built with a
+# step of 4 ms, above the bound, is run into the same wall and must fail one of the checks: the test checks that
+# the checks can see an unstable run.
+import physics.meshio { ObjMesh, objLoad }
+import deform.defmesh { DefMesh, defMeshFromObj }
+import deform.defshell { DefParams, DefModel, defParamsDefault, defBuild }
+import deform.defcrash { dcWallRun }
+import softbody.sbworld { sbCritDt, sbCritDtEstimate, sbPosX, sbPosY, sbPosZ }
+
+extern { function printf(fmt: string, ...) -> i32
+         function calloc(n: i64, size: i64) -> ptr<void> }
+
+function finite(d: DefModel) -> bool {
+    for i in 0 to d.nNodes {
+        let x: f64 = sbPosX()[i] + sbPosY()[i] + sbPosZ()[i]
+        if !(x == x) or x > 1.0e5 or x < -1.0e5 {
+            return false
+        }
+    }
+    return true
+}
+
+function good(d: DefModel, out: ptr<f64>) -> bool {
+    if !finite(d) { return false }
+    if !(out[14] < 150.0) { return false }
+    if !(out[2] <= out[1]) { return false }
+    return true
+}
+
+function main() -> i32 {
+    let o: ObjMesh = objLoad("assets/vehicles/chrono_audi/derived/audi_body_lod1.obj", 16384)
+    let m: DefMesh = defMeshFromObj(o)
+    let out: ptr<f64> = calloc(24, 8) as ptr<f64>
+    let mut ok: bool = true
+    let sp: array<f64, 2> = [90.0, 130.0]
+    for i in 0 to 2 {
+        let d: DefModel = defBuild(m, defParamsDefault())
+        if i == 0 {
+            printf("solver bound %.3f ms, power-iteration estimate %.3f ms, contact penalty bound %.3f ms, step used %.3f ms\n", sbCritDt() * 1000.0, sbCritDtEstimate() * 1000.0, d.critDt * 1000.0, d.par.dtMax * 1000.0)
+            if d.par.dtMax > sbCritDt() or d.par.dtMax > d.critDt {
+                ok = false
+            }
+        }
+        dcWallRun(d, sp[i] / 3.6, 0.3, 0.0, 0.0, 1480.0, 1053.5, out)
+        printf("%.0f km/h: plastic %.1f kJ of %.1f kJ, max node speed %.1f m/s, broken beams %.0f, peak %.1f g, finite %d\n", sp[i], out[2] / 1000.0, out[1] / 1000.0, out[14], out[13], out[3], finite(d) as i32)
+        if !good(d, out) {
+            ok = false
+        }
+    }
+    let mut p: DefParams = defParamsDefault()
+    p.dtMax = 4.0e-3
+    let d: DefModel = defBuild(m, p)
+    dcWallRun(d, 56.0 / 3.6, 0.3, 0.0, 0.0, 1480.0, 1053.5, out)
+    let g: bool = good(d, out)
+    printf("step 4 ms (above the bound): plastic %.3g J, max node speed %.3g m/s, checks pass: %d\n", out[2], out[14], g as i32)
+    if g {
+        ok = false
+    }
+    if ok {
+        println("PASS deform_stability")
+        return 0
+    }
+    println("FAIL deform_stability")
+    return 1
+}

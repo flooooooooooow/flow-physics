@@ -1,0 +1,615 @@
+# @module softbody.sbload
+# Reader for a JBeam-like JSON subset. The format is described in docs/softbody.md. This is a
+# parser written for this repository. It reads a file into memory, walks the text once and calls
+# the builder functions of softbody.sbworld.
+#
+# Top level object keys: "name" (ignored), "nodes", "beams", "triangles", "slots" (parsed and
+# ignored). Each of the three lists holds rows and option objects. A row is an array. An option
+# object sets properties for every later row of the same list, like the property rows of a JBeam
+# file. Node rows are ["id", x, y, z]. Beam rows are ["id1", "id2"]. Triangle rows are
+# ["id1", "id2", "id3"]. Keys are compared by a 32 bit FNV-1a hash.
+
+import softbody.sbworld { sbAddNode, sbAddBeam, sbAddTri, sbSetNodeFlag, sbSetNodeRadius, sbSetNodeFriction, sbBeamSetKind, sbBeamSetCompressionK, sbBeamSetPlastic, sbBeamSetBreak, sbBeamSetBounds, sbSetGroup, SB_FIXED, SB_COLLIDER, SB_TRI_COLLIDE, SB_TRI_AERO, SB_ANISO, SB_SUPPORT, SB_BOUNDED, sbNodeCount, sbBeamCount, sbTriCount }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fclose(f: ptr<void>) -> i32
+    function fseek(f: ptr<void>, off: i64, whence: i32) -> i32
+    function ftell(f: ptr<void>) -> i64
+    function fread(p: ptr<void>, size: i64, n: i64, f: ptr<void>) -> i64
+    function strtod(s: ptr<u8>, end: ptr<void>) -> f64
+}
+
+const SBL_K_NODEWEIGHT: i64 = 2766573761
+const SBL_K_FRICTIONCOEF: i64 = 701295154
+const SBL_K_COLLISION: i64 = 561437583
+const SBL_K_RADIUS: i64 = 230313139
+const SBL_K_FIXED: i64 = 3019201529
+const SBL_K_BEAMSPRING: i64 = 1125648631
+const SBL_K_BEAMSPRINGCOMPRESSION: i64 = 260130183
+const SBL_K_BEAMDAMP: i64 = 485270076
+const SBL_K_BEAMDEFORM: i64 = 4235596367
+const SBL_K_BEAMDEFORMCOMPRESSION: i64 = 860325983
+const SBL_K_BEAMSTRENGTH: i64 = 578143707
+const SBL_K_BEAMTYPE: i64 = 1411811738
+const SBL_K_BEAMLIMITLO: i64 = 3442978064
+const SBL_K_BEAMLIMITHI: i64 = 3408834446
+const SBL_K_BEAMHARDENING: i64 = 1544879860
+const SBL_K_BEAMMINFRACTION: i64 = 2205887444
+const SBL_K_COLLIDE: i64 = 2574882461
+const SBL_K_AERO: i64 = 3258495068
+const SBL_K_NORMAL: i64 = 1009949074
+const SBL_K_ANISOTROPIC: i64 = 2859095594
+const SBL_K_BOUNDED: i64 = 591842186
+const SBL_K_SUPPORT: i64 = 1998926472
+const SBL_K_NODES: i64 = 1364103258
+const SBL_K_BEAMS: i64 = 4023734955
+const SBL_K_TRIANGLES: i64 = 3634721602
+const SBL_K_TRUE: i64 = 1303515621
+const SBL_K_FALSE: i64 = 184981848
+
+let mut sbl_buf: ptr<u8> = null
+let mut sbl_len: i32 = 0
+let mut sbl_pos: i32 = 0
+let mut sbl_err: i32 = 0
+let mut sbl_sStart: i32 = 0
+let mut sbl_sLen: i32 = 0
+let mut sbl_ids: ptr<i64> = null
+let mut sbl_idx: ptr<i32> = null
+let mut sbl_cap: i32 = 0
+let mut sbl_nids: i32 = 0
+
+# node options
+let mut sbl_nMass: f64 = 1.0
+let mut sbl_nMu: f64 = 0.8
+let mut sbl_nRad: f64 = 0.02
+let mut sbl_nCol: bool = true
+let mut sbl_nFix: bool = false
+# beam options
+let mut sbl_bK: f64 = 1.0e5
+let mut sbl_bK2: f64 = -1.0
+let mut sbl_bC: f64 = 10.0
+let mut sbl_bYT: f64 = 0.0
+let mut sbl_bYC: f64 = -1.0
+let mut sbl_bBrk: f64 = 0.0
+let mut sbl_bType: i32 = 0
+let mut sbl_bLo: f64 = 0.0
+let mut sbl_bHi: f64 = 0.0
+let mut sbl_bHard: f64 = 0.0
+let mut sbl_bMinF: f64 = 0.1
+# triangle options
+let mut sbl_tCol: bool = true
+let mut sbl_tAero: bool = true
+
+# ---- scanning ----------------------------------------------------------------------------
+
+function sblCh() -> i32 {
+    if sbl_pos >= sbl_len {
+        return 0
+    }
+    return sbl_buf[sbl_pos] as i32
+}
+
+function sblWs() -> void {
+    while sbl_pos < sbl_len {
+        let c: i32 = sbl_buf[sbl_pos] as i32
+        if c == 32 or c == 10 or c == 13 or c == 9 {
+            sbl_pos = sbl_pos + 1
+        } else {
+            return
+        }
+    }
+}
+
+function sblFail(code: i32) -> void {
+    if sbl_err == 0 {
+        sbl_err = code
+    }
+}
+
+# Consumes the character c (after white space) or fails.
+function sblExpect(c: i32) -> bool {
+    sblWs()
+    if sblCh() == c {
+        sbl_pos = sbl_pos + 1
+        return true
+    }
+    sblFail(-2)
+    return false
+}
+
+# Reads a quoted string. Its bytes are at sbl_sStart for sbl_sLen. A backslash keeps the next
+# character.
+function sblString() -> bool {
+    sblWs()
+    if sblCh() != 34 {
+        sblFail(-2)
+        return false
+    }
+    sbl_pos = sbl_pos + 1
+    sbl_sStart = sbl_pos
+    while sbl_pos < sbl_len and sbl_buf[sbl_pos] as i32 != 34 {
+        if sbl_buf[sbl_pos] as i32 == 92 {
+            sbl_pos = sbl_pos + 1
+        }
+        sbl_pos = sbl_pos + 1
+    }
+    sbl_sLen = sbl_pos - sbl_sStart
+    if sbl_pos >= sbl_len {
+        sblFail(-2)
+        return false
+    }
+    sbl_pos = sbl_pos + 1
+    return true
+}
+
+function sblHash32() -> i64 {
+    let mut h: i64 = 2166136261
+    for i in 0 to sbl_sLen {
+        h = ((h ^ (sbl_buf[sbl_sStart + i] as i64)) * 16777619) & 4294967295
+    }
+    return h
+}
+
+function sblHash31() -> i64 {
+    let mut h: i64 = 5381
+    for i in 0 to sbl_sLen {
+        h = (h * 33 + (sbl_buf[sbl_sStart + i] as i64)) & 2147483647
+    }
+    return h
+}
+
+function sblNumber() -> f64 {
+    sblWs()
+    let c: i32 = sblCh()
+    if c == 45 or c == 43 or c == 46 or (c >= 48 and c <= 57) {
+        let v: f64 = strtod(&sbl_buf[sbl_pos], null)
+        while sbl_pos < sbl_len {
+            let d: i32 = sbl_buf[sbl_pos] as i32
+            if d == 45 or d == 43 or d == 46 or d == 101 or d == 69 or (d >= 48 and d <= 57) {
+                sbl_pos = sbl_pos + 1
+            } else {
+                return v
+            }
+        }
+        return v
+    }
+    sblFail(-2)
+    return 0.0
+}
+
+# Skips any JSON value.
+function sblSkip() -> void {
+    sblWs()
+    let c: i32 = sblCh()
+    if c == 34 {
+        let ok: bool = sblString()
+    } elif c == 91 or c == 123 {
+        let close: i32 = 93
+        if c == 123 {
+            close = 125
+        }
+        sbl_pos = sbl_pos + 1
+        sblWs()
+        if sblCh() == close {
+            sbl_pos = sbl_pos + 1
+            return
+        }
+        while sbl_err == 0 {
+            if c == 123 {
+                let ok: bool = sblString()
+                let ok2: bool = sblExpect(58)
+            }
+            sblSkip()
+            sblWs()
+            if sblCh() == 44 {
+                sbl_pos = sbl_pos + 1
+            } else {
+                let ok3: bool = sblExpect(close)
+                return
+            }
+        }
+    } else {
+        # number or bare word
+        while sbl_pos < sbl_len {
+            let d: i32 = sbl_buf[sbl_pos] as i32
+            if d == 44 or d == 93 or d == 125 or d == 32 or d == 10 or d == 13 or d == 9 {
+                return
+            }
+            sbl_pos = sbl_pos + 1
+        }
+    }
+}
+
+# ---- node id table -----------------------------------------------------------------------
+
+function sblIdKey() -> i64 {
+    let a: i64 = sblHash32() & 2147483647
+    let b: i64 = sblHash31()
+    return a * 2147483648 + b + 1
+}
+
+function sblIdPut(key: i64, index: i32) -> void {
+    let mut s: i32 = (key % (sbl_cap as i64)) as i32
+    while sbl_ids[s] != 0 {
+        if sbl_ids[s] == key {
+            sblFail(-3)
+            return
+        }
+        s = s + 1
+        if s >= sbl_cap {
+            s = 0
+        }
+    }
+    sbl_ids[s] = key
+    sbl_idx[s] = index
+}
+
+function sblIdGet(key: i64) -> i32 {
+    let mut s: i32 = (key % (sbl_cap as i64)) as i32
+    while sbl_ids[s] != 0 {
+        if sbl_ids[s] == key {
+            return sbl_idx[s]
+        }
+        s = s + 1
+        if s >= sbl_cap {
+            s = 0
+        }
+    }
+    return -1
+}
+
+# Reads a node id string and returns the node index, or -1 and sets the error.
+function sblNodeRef() -> i32 {
+    if not sblString() {
+        return -1
+    }
+    let i: i32 = sblIdGet(sblIdKey())
+    if i < 0 {
+        sblFail(-4)
+    }
+    return i
+}
+
+# ---- option objects ----------------------------------------------------------------------
+
+# Reads the value after a property name as a number, bool (1 or 0) or a type keyword hash.
+function sblOptValue(out: ptr<f64>) -> void {
+    sblWs()
+    let c: i32 = sblCh()
+    if c == 34 {
+        if sblString() {
+            out[0] = sblHash32() as f64
+        }
+    } elif c == 116 or c == 102 {
+        sbl_sStart = sbl_pos
+        while sbl_pos < sbl_len and sbl_buf[sbl_pos] as i32 >= 97 and sbl_buf[sbl_pos] as i32 <= 122 {
+            sbl_pos = sbl_pos + 1
+        }
+        sbl_sLen = sbl_pos - sbl_sStart
+        out[0] = 0.0
+        if sblHash32() == SBL_K_TRUE {
+            out[0] = 1.0
+        }
+    } else {
+        out[0] = sblNumber()
+    }
+}
+
+function sblNodeOptions(out: ptr<f64>) -> void {
+    let ok: bool = sblExpect(123)
+    sblWs()
+    if sblCh() == 125 {
+        sbl_pos = sbl_pos + 1
+        return
+    }
+    while sbl_err == 0 {
+        if not sblString() {
+            return
+        }
+        let key: i64 = sblHash32()
+        let ok2: bool = sblExpect(58)
+        sblOptValue(out)
+        if key == SBL_K_NODEWEIGHT {
+            sbl_nMass = out[0]
+        } elif key == SBL_K_FRICTIONCOEF {
+            sbl_nMu = out[0]
+        } elif key == SBL_K_RADIUS {
+            sbl_nRad = out[0]
+        } elif key == SBL_K_COLLISION {
+            sbl_nCol = out[0] != 0.0
+        } elif key == SBL_K_FIXED {
+            sbl_nFix = out[0] != 0.0
+        }
+        sblWs()
+        if sblCh() == 44 {
+            sbl_pos = sbl_pos + 1
+        } else {
+            let ok3: bool = sblExpect(125)
+            return
+        }
+    }
+}
+
+function sblBeamOptions(out: ptr<f64>) -> void {
+    let ok: bool = sblExpect(123)
+    sblWs()
+    if sblCh() == 125 {
+        sbl_pos = sbl_pos + 1
+        return
+    }
+    while sbl_err == 0 {
+        if not sblString() {
+            return
+        }
+        let key: i64 = sblHash32()
+        let ok2: bool = sblExpect(58)
+        sblOptValue(out)
+        if key == SBL_K_BEAMSPRING {
+            sbl_bK = out[0]
+        } elif key == SBL_K_BEAMSPRINGCOMPRESSION {
+            sbl_bK2 = out[0]
+        } elif key == SBL_K_BEAMDAMP {
+            sbl_bC = out[0]
+        } elif key == SBL_K_BEAMDEFORM {
+            sbl_bYT = out[0]
+        } elif key == SBL_K_BEAMDEFORMCOMPRESSION {
+            sbl_bYC = out[0]
+        } elif key == SBL_K_BEAMSTRENGTH {
+            sbl_bBrk = out[0]
+        } elif key == SBL_K_BEAMLIMITLO {
+            sbl_bLo = out[0]
+        } elif key == SBL_K_BEAMLIMITHI {
+            sbl_bHi = out[0]
+        } elif key == SBL_K_BEAMHARDENING {
+            sbl_bHard = out[0]
+        } elif key == SBL_K_BEAMMINFRACTION {
+            sbl_bMinF = out[0]
+        } elif key == SBL_K_BEAMTYPE {
+            let t: i64 = out[0] as i64
+            sbl_bType = 0
+            if t == SBL_K_ANISOTROPIC {
+                sbl_bType = 1
+            } elif t == SBL_K_BOUNDED {
+                sbl_bType = 2
+            } elif t == SBL_K_SUPPORT {
+                sbl_bType = 3
+            }
+        }
+        sblWs()
+        if sblCh() == 44 {
+            sbl_pos = sbl_pos + 1
+        } else {
+            let ok3: bool = sblExpect(125)
+            return
+        }
+    }
+}
+
+function sblTriOptions(out: ptr<f64>) -> void {
+    let ok: bool = sblExpect(123)
+    sblWs()
+    if sblCh() == 125 {
+        sbl_pos = sbl_pos + 1
+        return
+    }
+    while sbl_err == 0 {
+        if not sblString() {
+            return
+        }
+        let key: i64 = sblHash32()
+        let ok2: bool = sblExpect(58)
+        sblOptValue(out)
+        if key == SBL_K_COLLIDE {
+            sbl_tCol = out[0] != 0.0
+        } elif key == SBL_K_AERO {
+            sbl_tAero = out[0] != 0.0
+        }
+        sblWs()
+        if sblCh() == 44 {
+            sbl_pos = sbl_pos + 1
+        } else {
+            let ok3: bool = sblExpect(125)
+            return
+        }
+    }
+}
+
+# ---- lists -------------------------------------------------------------------------------
+
+# kind 0 nodes, 1 beams, 2 triangles
+function sblList(kind: i32, ox: f64, oy: f64, oz: f64, out: ptr<f64>) -> void {
+    let ok: bool = sblExpect(91)
+    sblWs()
+    if sblCh() == 93 {
+        sbl_pos = sbl_pos + 1
+        return
+    }
+    while sbl_err == 0 {
+        sblWs()
+        let c: i32 = sblCh()
+        if c == 123 {
+            if kind == 0 {
+                sblNodeOptions(out)
+            } elif kind == 1 {
+                sblBeamOptions(out)
+            } else {
+                sblTriOptions(out)
+            }
+        } elif c == 91 {
+            sbl_pos = sbl_pos + 1
+            if kind == 0 {
+                let okn: bool = sblString()
+                let key: i64 = sblIdKey()
+                let okc: bool = sblExpect(44)
+                let x: f64 = sblNumber()
+                let okd: bool = sblExpect(44)
+                let y: f64 = sblNumber()
+                let oke: bool = sblExpect(44)
+                let z: f64 = sblNumber()
+                if sbl_err == 0 {
+                    let id: i32 = sbAddNode(x + ox, y + oy, z + oz, sbl_nMass)
+                    if id < 0 {
+                        sblFail(-5)
+                    } else {
+                        sbSetNodeRadius(id, sbl_nRad)
+                        sbSetNodeFriction(id, sbl_nMu)
+                        let mut fl: i32 = 0
+                        if sbl_nCol {
+                            fl = fl | SB_COLLIDER
+                        }
+                        if sbl_nFix {
+                            fl = fl | SB_FIXED
+                        }
+                        sbSetNodeFlag(id, fl)
+                        sblIdPut(key, id)
+                    }
+                }
+            } elif kind == 1 {
+                let a: i32 = sblNodeRef()
+                let okc: bool = sblExpect(44)
+                let b: i32 = sblNodeRef()
+                if sbl_err == 0 {
+                    let id: i32 = sbAddBeam(a, b, sbl_bK, sbl_bC)
+                    if id < 0 {
+                        sblFail(-5)
+                    } else {
+                        if sbl_bType == 1 {
+                            sbBeamSetKind(id, SB_ANISO)
+                            let mut k2: f64 = sbl_bK2
+                            if k2 < 0.0 {
+                                k2 = sbl_bK
+                            }
+                            sbBeamSetCompressionK(id, k2)
+                        } elif sbl_bType == 2 {
+                            sbBeamSetBounds(id, sbl_bLo, sbl_bHi)
+                        } elif sbl_bType == 3 {
+                            sbBeamSetKind(id, SB_SUPPORT)
+                        }
+                        if sbl_bYT > 0.0 and sbl_bType < 2 {
+                            let mut yc: f64 = sbl_bYC
+                            if yc < 0.0 {
+                                yc = sbl_bYT
+                            }
+                            sbBeamSetPlastic(id, sbl_bYT, yc, sbl_bHard, sbl_bMinF)
+                        }
+                        if sbl_bBrk > 0.0 {
+                            sbBeamSetBreak(id, sbl_bBrk)
+                        }
+                    }
+                }
+            } else {
+                let a: i32 = sblNodeRef()
+                let okc: bool = sblExpect(44)
+                let b: i32 = sblNodeRef()
+                let okd: bool = sblExpect(44)
+                let cc: i32 = sblNodeRef()
+                if sbl_err == 0 {
+                    let mut fl: i32 = 0
+                    if sbl_tCol {
+                        fl = fl | SB_TRI_COLLIDE
+                    }
+                    if sbl_tAero {
+                        fl = fl | SB_TRI_AERO
+                    }
+                    let id: i32 = sbAddTri(a, b, cc, fl)
+                    if id < 0 {
+                        sblFail(-5)
+                    }
+                }
+            }
+            let oko: bool = sblExpect(93)
+        } else {
+            sblFail(-2)
+        }
+        sblWs()
+        if sblCh() == 44 {
+            sbl_pos = sbl_pos + 1
+        } else {
+            let okz: bool = sblExpect(93)
+            return
+        }
+    }
+}
+
+# ---- entry points ------------------------------------------------------------------------
+
+# Position of the byte where the last load stopped.
+export function sbLoadErrorPos() -> i32 {
+    return sbl_pos
+}
+
+# Loads a vehicle from a JSON file. Nodes are added to the current world in the node group
+# `group`, shifted by (ox, oy, oz). Returns 0 on success, -1 if the file cannot be read, -2 for
+# a syntax error, -3 for a repeated node id, -4 for an unknown node id and -5 when the world has
+# no room left. Nodes already added stay in the world after an error.
+export function sbLoadJson(path: string, group: i32, ox: f64, oy: f64, oz: f64) -> i32 {
+    let f: ptr<void> = fopen(path, "rb")
+    if f == null {
+        return -1
+    }
+    let e: i32 = fseek(f, 0, 2)
+    let n: i64 = ftell(f)
+    let e2: i32 = fseek(f, 0, 0)
+    sbl_buf = calloc(n + 8, 1) as ptr<u8>
+    let got: i64 = fread(sbl_buf as ptr<void>, 1, n, f)
+    let c: i32 = fclose(f)
+    sbl_len = n as i32
+    sbl_pos = 0
+    sbl_err = 0
+    sbl_cap = 8192
+    while sbl_cap < sbl_len / 4 {
+        sbl_cap = sbl_cap * 2
+    }
+    sbl_ids = calloc(sbl_cap as i64, 8) as ptr<i64>
+    sbl_idx = calloc(sbl_cap as i64, 4) as ptr<i32>
+    sbl_nMass = 1.0
+    sbl_nMu = 0.8
+    sbl_nRad = 0.02
+    sbl_nCol = true
+    sbl_nFix = false
+    sbl_bK = 1.0e5
+    sbl_bK2 = -1.0
+    sbl_bC = 10.0
+    sbl_bYT = 0.0
+    sbl_bYC = -1.0
+    sbl_bBrk = 0.0
+    sbl_bType = 0
+    sbl_bLo = 0.0
+    sbl_bHi = 0.0
+    sbl_bHard = 0.0
+    sbl_bMinF = 0.1
+    sbl_tCol = true
+    sbl_tAero = true
+    sbSetGroup(group)
+    let out: ptr<f64> = calloc(4, 8) as ptr<f64>
+    let ok: bool = sblExpect(123)
+    sblWs()
+    while sbl_err == 0 and sblCh() != 125 {
+        if not sblString() {
+            break
+        }
+        let key: i64 = sblHash32()
+        let okc: bool = sblExpect(58)
+        if key == SBL_K_NODES {
+            sblList(0, ox, oy, oz, out)
+        } elif key == SBL_K_BEAMS {
+            sblList(1, ox, oy, oz, out)
+        } elif key == SBL_K_TRIANGLES {
+            sblList(2, ox, oy, oz, out)
+        } else {
+            sblSkip()
+        }
+        sblWs()
+        if sblCh() == 44 {
+            sbl_pos = sbl_pos + 1
+        }
+    }
+    free(sbl_buf as ptr<void>)
+    free(sbl_ids as ptr<void>)
+    free(sbl_idx as ptr<void>)
+    free(out as ptr<void>)
+    return sbl_err
+}

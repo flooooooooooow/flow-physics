@@ -1,0 +1,299 @@
+# @module deform.defcrash
+# Planar rigid chassis coupled to the shell, for the crash tests and the headless examples, and the reference
+# formulas that the tests compare with.
+#
+# The chassis has three degrees of freedom in the ground plane (x, z, yaw). The shell touches the static colliders
+# itself (deform.defshell, shell-resolved contact) and the force and torque it returns drive the chassis. Tires, aerodynamics
+# and the ground are not modelled, because a crash lasts about 100 ms. One scenario is alive at a time.
+# Names carry a dc prefix.
+
+import softbody.sbworld { sbBrokenCount }
+import deform.defshell { DefModel, defStat, defMaxSpeed, DEF_S_CONTACT, defClearColliders, defSetAlways, defAddPlane, defSetPosePlanar, defSetVelocity, defSetFrameAccel, defStep, defReaction, defCrushEnergy, defDisplacement }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+}
+
+let mut dc_s: ptr<f64> = null
+
+# state slots
+const C_X: i32 = 0
+const C_Z: i32 = 1
+const C_YAW: i32 = 2
+const C_VX: i32 = 3
+const C_VZ: i32 = 4
+const C_W: i32 = 5
+const C_M: i32 = 6
+const C_I: i32 = 7
+const C_CG: i32 = 8
+const C_AX: i32 = 9
+const C_AZ: i32 = 10
+const C_AYAW: i32 = 11
+const C_T: i32 = 12
+const C_X0: i32 = 13
+const C_COUNT: i32 = 20
+
+export function dcInit(mass: f64, inertiaYaw: f64, cgHeight: f64, x: f64, z: f64, yaw: f64, vx: f64, vz: f64, w: f64) -> void {
+    if dc_s == null {
+        dc_s = calloc(C_COUNT as i64, 8) as ptr<f64>
+    }
+    for i in 0 to C_COUNT {
+        dc_s[i] = 0.0
+    }
+    dc_s[C_X] = x
+    dc_s[C_Z] = z
+    dc_s[C_YAW] = yaw
+    dc_s[C_VX] = vx
+    dc_s[C_VZ] = vz
+    dc_s[C_W] = w
+    dc_s[C_M] = mass
+    dc_s[C_I] = inertiaYaw
+    dc_s[C_CG] = cgHeight
+    dc_s[C_X0] = x
+}
+
+export function dcGet(i: i32) -> f64 {
+    return dc_s[i]
+}
+
+export const DC_X: i32 = 0
+export const DC_Z: i32 = 1
+export const DC_YAW: i32 = 2
+export const DC_VX: i32 = 3
+export const DC_VZ: i32 = 4
+export const DC_W: i32 = 5
+export const DC_AX: i32 = 9
+export const DC_AZ: i32 = 10
+export const DC_T: i32 = 12
+
+# One step of dt seconds (dt must not exceed the shell step limit). The chassis acceleration of the previous step
+# feeds the pseudo force of the shell, so the shell sees the frame that the chassis really has.
+export function dcStep(model: DefModel, dt: f64) -> void {
+    let c: f64 = cos(dc_s[C_YAW])
+    let s: f64 = sin(dc_s[C_YAW])
+    defSetPosePlanar(model, dc_s[C_X], dc_s[C_CG], dc_s[C_Z], dc_s[C_YAW])
+    defSetVelocity(model, dc_s[C_VX], 0.0, dc_s[C_VZ], 0.0, dc_s[C_W], 0.0)
+    # effective gravity in body axes: g - a, with a the world acceleration of the chassis (planar), R^T v for rows of R
+    let ax: f64 = dc_s[C_AX]
+    let az: f64 = dc_s[C_AZ]
+    let gbx: f64 = c * (0.0 - ax) + (0.0 - s) * (0.0 - az)
+    let gbz: f64 = s * (0.0 - ax) + c * (0.0 - az)
+    defSetFrameAccel(model, gbx, 0.0 - 9.81, gbz)
+    defStep(model, dt)
+    let out: ptr<f64> = &dc_s[14]
+    defReaction(model, out)
+    # body force to world: R f with R = [[c,0,s],[0,1,0],[-s,0,c]]
+    let fx: f64 = c * out[0] + s * out[2]
+    let fz: f64 = (0.0 - s) * out[0] + c * out[2]
+    dc_s[C_AX] = fx / dc_s[C_M]
+    dc_s[C_AZ] = fz / dc_s[C_M]
+    dc_s[C_AYAW] = out[4] / dc_s[C_I]
+    dc_s[C_VX] = dc_s[C_VX] + dt * dc_s[C_AX]
+    dc_s[C_VZ] = dc_s[C_VZ] + dt * dc_s[C_AZ]
+    dc_s[C_W] = dc_s[C_W] + dt * dc_s[C_AYAW]
+    dc_s[C_X] = dc_s[C_X] + dt * dc_s[C_VX]
+    dc_s[C_Z] = dc_s[C_Z] + dt * dc_s[C_VZ]
+    dc_s[C_YAW] = dc_s[C_YAW] + dt * dc_s[C_W]
+    dc_s[C_T] = dc_s[C_T] + dt
+}
+
+export function dcKinetic() -> f64 {
+    return 0.5 * dc_s[C_M] * (dc_s[C_VX] * dc_s[C_VX] + dc_s[C_VZ] * dc_s[C_VZ]) + 0.5 * dc_s[C_I] * dc_s[C_W] * dc_s[C_W]
+}
+
+# SAE J211 channel frequency class filter, four-pole phaseless Butterworth (two passes), sample interval dt.
+export function dcCfc(x: ptr<f64>, n: i32, dt: f64, cfc: f64) -> void {
+    let wd: f64 = 2.0 * 3.141592653589793 * cfc * 2.0775
+    let wa: f64 = tan(wd * dt / 2.0)
+    let r2: f64 = 1.4142135623730951
+    let den: f64 = 1.0 + r2 * wa + wa * wa
+    let a0: f64 = wa * wa / den
+    let a1: f64 = 2.0 * a0
+    let b1: f64 = (0.0 - 2.0) * (wa * wa - 1.0) / den
+    let b2: f64 = (0.0 - 1.0 + r2 * wa - wa * wa) / den
+    let y: ptr<f64> = calloc((n + 4) as i64, 8) as ptr<f64>
+    for pass in 0 to 2 {
+        for k in 0 to n {
+            let mut i: i32 = k
+            let mut i1: i32 = k - 1
+            let mut i2: i32 = k - 2
+            if pass == 1 {
+                i = n - 1 - k
+                i1 = i + 1
+                i2 = i + 2
+            }
+            let x0: f64 = x[i]
+            let mut x1: f64 = x0
+            let mut x2: f64 = x0
+            let mut y1: f64 = x0
+            let mut y2: f64 = x0
+            if k >= 1 {
+                x1 = x[i1]
+                y1 = y[i1]
+            }
+            if k >= 2 {
+                x2 = x[i2]
+                y2 = y[i2]
+            }
+            y[i] = a0 * x0 + a1 * x1 + a0 * x2 + b1 * y1 + b2 * y2
+        }
+        for k in 0 to n {
+            x[k] = y[k]
+        }
+    }
+    free(y as ptr<void>)
+}
+
+# Campbell model (Campbell, SAE 740565, 1974): the force per unit width of a barrier crush grows linearly with
+# the crush C, F / w = A + B C. Energy balance for a car of mass m and width w that stops in crush C at impact
+# speed V: m V^2 / 2 = w (G + A C + B C^2 / 2), with the damage threshold energy G = A^2 / (2 B). The
+# speed-crush line V = b0 + b1 C has b1 = sqrt(B w / m) and b0 = A w / (m b1).
+# Returns the crush C in m for impact speed V.
+export function dcCampbellCrush(a: f64, b: f64, w: f64, m: f64, v: f64) -> f64 {
+    let g: f64 = a * a / (2.0 * b)
+    let e: f64 = 0.5 * m * v * v / w - g
+    if e <= 0.0 {
+        return 0.0
+    }
+    # A C + B C^2 / 2 = e  ->  C = (-A + sqrt(A^2 + 2 B e)) / B
+    return (0.0 - a + sqrt(a * a + 2.0 * b * e)) / b
+}
+
+# Energy of the Campbell crush, J: w (A C + B C^2 / 2).
+export function dcCampbellEnergy(a: f64, b: f64, w: f64, c: f64) -> f64 {
+    return w * (a * c + 0.5 * b * c * c)
+}
+
+# Straight run into a rigid wall. The undamaged nose is gap metres from the wall at the start, the car has speed v0 and
+# its centreline is offset by zOff. Runs until 0.25 s after the first contact (or until the car has rebounded and
+# stopped), then fills out:
+#  0 impact speed (m/s)             1 kinetic energy at impact (J)       2 plastic work at the end (J)
+#  3 peak cabin deceleration, CFC 60 (g)   4 peak unfiltered (g)         5 time of the filtered peak after contact (s)
+#  6 dynamic crush: chassis travel after first contact up to maximum (m)  7 residual crush at the end (m)
+#  8 time from contact to zero velocity (s)   9 time in contact (s)       10 rebound speed (m/s)
+# 11 mean deceleration to zero velocity (g)   12 kinetic energy at the end (J)  13 broken beams
+# 14 largest node speed seen (m/s)            15 shell steps run             16 final x of the chassis (m)
+# 17 x of the chassis at first contact (m)    18 nose x of the undamaged shell at first contact (m)
+# 19 wall time of the run (s)
+export function dcWallRun(model: DefModel, v0: f64, gap: f64, zOff: f64, yaw: f64, mass: f64, iyaw: f64, out: ptr<f64>) -> void {
+    let dt: f64 = model.par.dtMax
+    let wallX: f64 = model.xMax + gap
+    dcInit(mass, iyaw, 0.72, 0.0, zOff, yaw, v0, 0.0, 0.0)
+    defClearColliders(model)
+    defAddPlane(model, 1.0, 0.0, 0.0, wallX)
+    let nmax: i32 = ((gap / v0 + 0.5) / dt) as i32 + 4000
+    let ax: ptr<f64> = calloc(nmax as i64, 8) as ptr<f64>
+    let xs: ptr<f64> = calloc(nmax as i64, 8) as ptr<f64>
+    let vs: ptr<f64> = calloc(nmax as i64, 8) as ptr<f64>
+    let t0: f64 = dcNowS()
+    let e0: f64 = dcKinetic()
+    let mut n: i32 = 0
+    let mut tc: f64 = -1.0
+    let mut xc: f64 = 0.0
+    let mut vmax: f64 = 0.0
+    let mut tStop: f64 = -1.0
+    let mut tLast: f64 = -1.0
+    let mut done: bool = false
+    while n < nmax and !done {
+        dcStep(model, dt)
+        ax[n] = 0.0 - dc_s[C_AX]
+        xs[n] = dc_s[C_X]
+        vs[n] = dc_s[C_VX]
+        vmax = dmaxc(vmax, defMaxSpeed(model))
+        if defStat(model, DEF_S_CONTACT) > 0.0 {
+            if tc < 0.0 {
+                tc = dc_s[C_T]
+                xc = dc_s[C_X]
+            }
+            tLast = dc_s[C_T]
+        }
+        if tc >= 0.0 and tStop < 0.0 and dc_s[C_VX] <= 0.0 {
+            tStop = dc_s[C_T]
+        }
+        if tc >= 0.0 and dc_s[C_T] > tc + 0.25 {
+            done = true
+        }
+        n = n + 1
+    }
+    # the chassis is at rest after the crash. The shell rings down for 0.3 s with no contact so that its state and
+    # the ledger are settled before they are read.
+    let kePost: f64 = dcKinetic()
+    defClearColliders(model)
+    defSetVelocity(model, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    defSetFrameAccel(model, 0.0, 0.0 - 9.81, 0.0)
+    defSetAlways(model, true)
+    for q in 0 to 1500 {
+        defStep(model, dt)
+    }
+    defSetAlways(model, false)
+    let raw: ptr<f64> = calloc(n as i64, 8) as ptr<f64>
+    let mut peakRaw: f64 = 0.0
+    for i in 0 to n {
+        raw[i] = ax[i]
+        peakRaw = dmaxc(peakRaw, ax[i])
+    }
+    dcCfc(raw, n, dt, 60.0)
+    let mut pk: f64 = 0.0
+    let mut tp: f64 = 0.0
+    let mut xmax: f64 = 0.0
+    let mut vend: f64 = 0.0
+    for i in 0 to n {
+        if raw[i] > pk {
+            pk = raw[i]
+            tp = (i as f64) * dt - tc
+        }
+        xmax = dmaxc(xmax, xs[i])
+    }
+    vend = vs[n - 1]
+    out[0] = v0
+    out[1] = e0
+    out[2] = defCrushEnergy(model)
+    out[3] = pk / 9.81
+    out[4] = peakRaw / 9.81
+    out[5] = tp
+    out[6] = xmax - xc
+    out[7] = xs[n - 1] - xc
+    out[8] = tStop - tc
+    out[9] = tLast - tc
+    out[10] = 0.0 - dmin2(vend, 0.0)
+    if tStop > tc {
+        out[11] = (v0 / (tStop - tc)) / 9.81
+    } else {
+        out[11] = 0.0
+    }
+    out[12] = kePost
+    out[13] = sbBrokenCount() as f64
+    out[14] = vmax
+    out[15] = defStat(model, 34)
+    out[16] = xs[n - 1]
+    out[17] = xc
+    out[18] = model.xMax
+    out[19] = dcNowS() - t0
+    free(ax as ptr<void>)
+    free(xs as ptr<void>)
+    free(vs as ptr<void>)
+    free(raw as ptr<void>)
+}
+
+function dmaxc(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function dmin2(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+extern {
+    function clock_gettime_nsec_np(clk: i32) -> i64
+}
+
+export function dcNowS() -> f64 {
+    return (clock_gettime_nsec_np(6) as f64) * 1.0e-9
+}

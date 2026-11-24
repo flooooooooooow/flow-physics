@@ -1,0 +1,82 @@
+# Structural solver benchmarks: degrees of freedom solved per second for the banded Cholesky static
+# solve, and the time of the subspace eigenvalue solver. CPU seconds, single thread.
+# Run from the repository root:  nice -n 10 flow run tests/structure/struct_bench.flow
+import structure.struct_fem { struct_pi, struct_f64s, struct_csv_open, struct_csv_text, struct_csv_num, struct_csv_close, struct_num, struct_line, struct_clock, StructModel, struct_model_new, struct_add_node, struct_add_frame, struct_fix_all, struct_load, struct_solve_static, struct_modes, struct_nfree, struct_bandwidth }
+
+function beam(n: i32) -> StructModel {
+    let m: StructModel = struct_model_new(n + 2, n + 2, 1)
+    let d: f64 = 0.05
+    let a: f64 = struct_pi() * d * d / 4.0
+    let ii: f64 = struct_pi() * d * d * d * d / 64.0
+    for k in 0 to (n + 1) {
+        struct_add_node(m, (k as f64) / (n as f64), 0.0, 0.0)
+    }
+    for k in 0 to n {
+        struct_add_frame(m, k, k + 1, 210.0e9, 80.0e9, a, ii, ii, 2.0 * ii, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    }
+    struct_fix_all(m, 0)
+    struct_load(m, n, 2, -1000.0)
+    return m
+}
+
+function main() -> i32 {
+    let f: ptr<void> = struct_csv_open("tests/structure/data/struct_bench.csv")
+    struct_csv_text(f, "case,elements,free_dofs,half_bandwidth,seconds,dofs_per_second\n")
+    let sizes: ptr<f64> = struct_f64s(4)
+    sizes[0] = 1000.0
+    sizes[1] = 4000.0
+    sizes[2] = 16000.0
+    sizes[3] = 64000.0
+    for k in 0 to 4 {
+        let n: i32 = sizes[k] as i32
+        let m: StructModel = beam(n)
+        let t0: f64 = struct_clock()
+        struct_solve_static(m)
+        let dt: f64 = struct_clock() - t0
+        struct_csv_text(f, "static beam,")
+        struct_csv_num(f, sizes[k])
+        struct_csv_text(f, ",")
+        struct_csv_num(f, struct_nfree(m) as f64)
+        struct_csv_text(f, ",")
+        struct_csv_num(f, struct_bandwidth(m) as f64)
+        struct_csv_text(f, ",")
+        struct_csv_num(f, dt)
+        struct_csv_text(f, ",")
+        struct_csv_num(f, (struct_nfree(m) as f64) / dt)
+        struct_csv_text(f, "\n")
+        struct_num("static solve, elements", sizes[k])
+        struct_num("  free dofs", struct_nfree(m) as f64)
+        struct_num("  half bandwidth", struct_bandwidth(m) as f64)
+        struct_num("  seconds", dt)
+        struct_num("  dofs per second", (struct_nfree(m) as f64) / dt)
+    }
+    let sizes2: ptr<f64> = struct_f64s(3)
+    sizes2[0] = 50.0
+    sizes2[1] = 100.0
+    sizes2[2] = 200.0
+    for k in 0 to 3 {
+        let n: i32 = sizes2[k] as i32
+        let m: StructModel = beam(n)
+        let hz: ptr<f64> = struct_f64s(8)
+        let ph: ptr<f64> = struct_f64s(8 * 6 * (n + 1))
+        let t0: f64 = struct_clock()
+        let it: i32 = struct_modes(m, 4, hz, ph)
+        let dt: f64 = struct_clock() - t0
+        struct_csv_text(f, "4 modes by subspace iteration,")
+        struct_csv_num(f, sizes2[k])
+        struct_csv_text(f, ",")
+        struct_csv_num(f, struct_nfree(m) as f64)
+        struct_csv_text(f, ",")
+        struct_csv_num(f, struct_bandwidth(m) as f64)
+        struct_csv_text(f, ",")
+        struct_csv_num(f, dt)
+        struct_csv_text(f, ",")
+        struct_csv_num(f, (struct_nfree(m) as f64) / dt)
+        struct_csv_text(f, "\n")
+        struct_num("modes, elements", sizes2[k])
+        struct_num("  iterations", it as f64)
+        struct_num("  seconds", dt)
+    }
+    struct_csv_close(f)
+    return 0
+}

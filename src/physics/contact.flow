@@ -1,0 +1,133 @@
+# @module physics.contact
+# Contact points and manifolds produced by the narrow phase.
+#
+# Conventions:
+#   normal      unit vector pointing from shape A toward shape B
+#   depth       penetration along the normal, positive when the shapes overlap
+#   pos         world point halfway between the two penetrating surface points
+#   id          feature id, stable while the same geometric feature stays in
+#               contact, used to match points between frames for warm starting
+
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_sub, vec3_dot, vec3_cross, vec3_neg }
+
+export struct ContactPoint {
+    pos: Vec3,
+    depth: f64,
+    id: i32
+}
+
+export struct Manifold {
+    n: i32,
+    normal: Vec3,
+    pts: array<ContactPoint, 4>
+}
+
+# Scratch list used while a pair is being tested.
+export struct PointBuf {
+    n: i32,
+    pts: array<ContactPoint, 32>
+}
+
+export function contact_point(pos: Vec3, depth: f64, id: i32) -> ContactPoint {
+    return ContactPoint { pos: pos, depth: depth, id: id }
+}
+
+export function manifold_empty() -> Manifold {
+    let z: ContactPoint = ContactPoint { pos: vec3_zero(), depth: 0.0, id: 0 }
+    return Manifold { n: 0, normal: vec3(0.0, 1.0, 0.0), pts: [z, z, z, z] }
+}
+
+export function manifold_one(normal: Vec3, p: ContactPoint) -> Manifold {
+    let mut m: Manifold = manifold_empty()
+    m.normal = normal
+    m.n = 1
+    m.pts[0] = p
+    return m
+}
+
+# Swap the roles of A and B.
+export function manifold_flip(m: Manifold) -> Manifold {
+    let mut r: Manifold = m
+    r.normal = vec3_neg(m.normal)
+    return r
+}
+
+export function pointbuf_new() -> PointBuf {
+    let z: ContactPoint = ContactPoint { pos: vec3_zero(), depth: 0.0, id: 0 }
+    return PointBuf {
+        n: 0,
+        pts: [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]
+    }
+}
+
+export function pointbuf_add(b: ptr<PointBuf>, p: ContactPoint) -> void {
+    if b.n < 32 {
+        b.pts[b.n] = p
+        b.n = b.n + 1
+    }
+}
+
+# Keep at most four points: the deepest, the one farthest from it, then the
+# two that enclose the largest area on either side of that segment. The
+# choice is deterministic for a given input order.
+export function manifold_from_points(normal: Vec3, buf: PointBuf) -> Manifold {
+    let mut m: Manifold = manifold_empty()
+    m.normal = normal
+    if buf.n <= 4 {
+        m.n = buf.n
+        for i in 0 to buf.n {
+            m.pts[i] = buf.pts[i]
+        }
+        return m
+    }
+    let mut a: i32 = 0
+    for i in 1 to buf.n {
+        if buf.pts[i].depth > buf.pts[a].depth {
+            a = i
+        }
+    }
+    let pa: Vec3 = buf.pts[a].pos
+    let mut b: i32 = -1
+    let mut best: f64 = -1.0
+    for i in 0 to buf.n {
+        if i != a {
+            let d: Vec3 = vec3_sub(buf.pts[i].pos, pa)
+            let d2: f64 = vec3_dot(d, d)
+            if d2 > best {
+                best = d2
+                b = i
+            }
+        }
+    }
+    let pb: Vec3 = buf.pts[b].pos
+    let ab: Vec3 = vec3_sub(pb, pa)
+    let mut c: i32 = -1
+    let mut d: i32 = -1
+    let mut smax: f64 = 0.0
+    let mut smin: f64 = 0.0
+    for i in 0 to buf.n {
+        if i != a and i != b {
+            let s: f64 = vec3_dot(normal, vec3_cross(ab, vec3_sub(buf.pts[i].pos, pa)))
+            if s > smax {
+                smax = s
+                c = i
+            }
+            if s < smin {
+                smin = s
+                d = i
+            }
+        }
+    }
+    m.pts[0] = buf.pts[a]
+    m.pts[1] = buf.pts[b]
+    m.n = 2
+    if c >= 0 {
+        m.pts[m.n] = buf.pts[c]
+        m.n = m.n + 1
+    }
+    if d >= 0 {
+        m.pts[m.n] = buf.pts[d]
+        m.n = m.n + 1
+    }
+    return m
+}

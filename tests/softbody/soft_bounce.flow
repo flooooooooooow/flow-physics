@@ -1,0 +1,70 @@
+# A node dropped on a plane bounces according to the contact restitution.
+#
+# A Kelvin-Voigt contact (linear spring and damper) with damping ratio z has a restitution
+# coefficient e = exp(-z pi / sqrt(1 - z^2)) when the damper force may pull as well as push, the
+# ratio of successive half-cycle amplitudes of a damped oscillator (Inman, Engineering Vibration,
+# logarithmic decrement). sbSetContact inverts it. The rebound height of a ball dropped from rest is
+# e^2 times the drop height. The test drops from 1 m with e = 0.3, 0.5 and 0.8, measures the
+# apex after the first bounce and passes when each is within 8 percent of e^2 h.
+
+import softbody.sbworld { sbInit, sbAddNode, sbFinalize, sbStep, sbPosY, sbVelY, sbSetNodeFlag, sbSetNodeRadius, sbStartLeapfrog, sbSetGravity, sbSetStep, sbSetPlane, sbSetContact, SB_COLLIDER, sbShutdown }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function bounce(e: f64) -> f64 {
+    sbInit(4, 4, 4, 1)
+    sbSetGravity(0.0, -9.81, 0.0)
+    sbSetStep(0.0005)
+    sbSetContact(2.0e5, e, 0.0)
+    sbSetPlane(0.0, 1.0, 0.0, 0.0, 0.5)
+    let r: f64 = 0.05
+    let n: i32 = sbAddNode(0.0, 1.0 + r, 0.0, 1.0)
+    sbSetNodeFlag(n, SB_COLLIDER)
+    sbSetNodeRadius(n, r)
+    sbFinalize()
+    sbStartLeapfrog()
+    let mut hit: bool = false
+    let mut apex: f64 = 0.0
+    let mut s: i32 = 0
+    while s < 6000 {
+        sbStep()
+        s = s + 1
+        let y: f64 = sbPosY()[n] - r
+        if y < 0.0 {
+            hit = true
+        }
+        if hit and y > 0.0 and sbVelY()[n] > 0.0 {
+            if y > apex {
+                apex = y
+            }
+        }
+        if hit and sbVelY()[n] < 0.0 and apex > 0.0 {
+            s = 6000
+        }
+    }
+    sbShutdown()
+    return apex
+}
+
+function main() -> i32 {
+    let mut ok: bool = true
+    let es: array<f64, 3> = [0.3, 0.5, 0.8]
+    for q in 0 to 3 {
+        let e: f64 = es[q]
+        let apex: f64 = bounce(e)
+        let want: f64 = e * e * 1.0
+        let err: f64 = (apex - want) / want
+        printf("bounce: e %.2f apex %.4f m expected %.4f m error %.2f percent\n", e, apex, want, 100.0 * err)
+        if err > 0.08 or err < -0.08 {
+            ok = false
+        }
+    }
+    if ok {
+        println("PASS soft_bounce")
+        return 0
+    }
+    println("FAIL soft_bounce")
+    return 1
+}

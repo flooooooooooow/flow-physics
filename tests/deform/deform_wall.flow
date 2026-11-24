@@ -1,0 +1,60 @@
+# Rigid car into a rigid wall at 56 km/h, the full width frontal speed of the US NCAP test (35 mph).
+#
+# The shell carries the contact (shell-resolved contact) and drives a planar rigid chassis of 1480 kg (the 1557 kg of the
+# Chrono Audi sprung mass minus the 77 kg of shell). Peak deceleration is the CFC 60 filtered chassis acceleration,
+# which stands for the passenger cell (the cell nodes are fixed to the chassis). Reported against two references:
+#  1. The Campbell model, F / w = A + B C (Campbell, SAE 740565, 1974), with coefficients of the order given for mid-size
+#     cars in the CRASH3 tables. The exact table was not retrieved while this was written (network searches returned no
+#     numbers), so A = 79 kN/m (450 lb/in) and B = 0.9 MN/m^2 (130 lb/in^2) are recalled orders of magnitude and are
+#     reported as such.
+#  2. The ranges of the project brief for a mid-size car at 56 km/h: peak 30 to 45 g, dynamic crush 0.5 to 0.75 m, about
+#     100 ms to stop (the same ranges as docs/softbody.md).
+# Shell parameters are the defaults, which come from column theory and were not adjusted to these ranges. The test
+# passes on sanity checks only (it can fail: positive plastic work, bounded by the kinetic energy, the chassis
+# stops, finite numbers). Landing inside or outside the ranges is reported and does not decide the result.
+
+import physics.meshio { ObjMesh, objLoad }
+import deform.defmesh { DefMesh, defMeshFromObj }
+import deform.defshell { DefModel, defParamsDefault, defBuild, defRelease }
+import deform.defcrash { dcWallRun, dcCampbellCrush, dcCampbellEnergy }
+
+extern { function printf(fmt: string, ...) -> i32 }
+
+function main() -> i32 {
+    let o: ObjMesh = objLoad("assets/vehicles/chrono_audi/derived/audi_body_lod1.obj", 16384)
+    let m: DefMesh = defMeshFromObj(o)
+    let d: DefModel = defBuild(m, defParamsDefault())
+    let out: ptr<f64> = calloc(24, 8) as ptr<f64>
+    let v0: f64 = 56.0 / 3.6
+    dcWallRun(d, v0, 0.3, 0.0, 0.0, 1480.0, 1053.5, out)
+    let ke: f64 = out[1]
+    printf("shell: %d nodes, %d beams\n", d.nNodes, d.nBeams)
+    printf("impact speed %.3f m/s, kinetic energy %.0f J\n", out[0], ke)
+    printf("peak cabin deceleration CFC60 %.1f g (raw %.1f g) at %.1f ms\n", out[3], out[4], out[5] * 1000.0)
+    printf("dynamic crush %.3f m, residual crush %.3f m\n", out[6], out[7])
+    printf("time to zero velocity %.1f ms, contact time %.1f ms, rebound speed %.2f m/s\n", out[8] * 1000.0, out[9] * 1000.0, out[10])
+    printf("mean deceleration to rest %.1f g\n", out[11])
+    printf("plastic work %.0f J = %.1f percent of the kinetic energy, kinetic at end %.0f J, broken beams %.0f, max node speed %.1f m/s\n", out[2], 100.0 * out[2] / ke, out[12], out[13], out[14])
+    printf("wall time %.2f s\n", out[19])
+    let a: f64 = 79000.0
+    let b: f64 = 900000.0
+    let w: f64 = 1.6
+    let c: f64 = dcCampbellCrush(a, b, w, 1480.0, v0)
+    printf("Campbell (A %.0f N/m, B %.0f N/m2, w %.1f m, m 1480 kg): crush %.3f m, crush energy %.0f J (%.1f percent of the kinetic energy), mean force %.0f kN\n", a, b, w, c, dcCampbellEnergy(a, b, w, c), 100.0 * dcCampbellEnergy(a, b, w, c) / ke, dcCampbellEnergy(a, b, w, c) / c / 1000.0)
+    printf("shell mean crush force (plastic work / dynamic crush) %.0f kN\n", out[2] / out[6] / 1000.0)
+    printf("brief ranges: peak 30 to 45 g, crush 0.5 to 0.75 m, stop about 100 ms\n")
+    let mut ok: bool = true
+    if !(out[2] > 0.0) { ok = false }
+    if out[2] > ke * 1.001 { ok = false }
+    if !(out[8] > 0.0) { ok = false }
+    if out[3] < 1.0 or out[3] > 500.0 { ok = false }
+    if out[14] > 200.0 { ok = false }
+    if ok {
+        println("PASS deform_wall")
+        return 0
+    }
+    println("FAIL deform_wall")
+    return 1
+}
+
+extern { function calloc(n: i64, size: i64) -> ptr<void> }

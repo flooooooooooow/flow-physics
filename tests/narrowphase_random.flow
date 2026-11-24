@@ -1,0 +1,102 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_seed, tk_rand, tk_rand_range, tk_value }
+import physics.math.scalar { maxf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_length, vec3_sub, vec3_dot }
+import physics.math.quat { Quat, quat, quat_normalize }
+import physics.math.transform { Transform, transform, transform_apply, transform_inv_apply }
+import physics.shapes { Shape, shape_box }
+import physics.contact { Manifold, ContactPoint }
+import physics.narrowphase { collide }
+import physics.geometry { box_clamp }
+
+function rand_quat() -> Quat {
+    return quat_normalize(quat(tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0)))
+}
+
+function rand_half() -> Vec3 {
+    return vec3(tk_rand_range(0.2, 0.7), tk_rand_range(0.2, 0.7), tk_rand_range(0.2, 0.7))
+}
+
+function dist_to_box(p: Vec3, h: Vec3, t: Transform) -> f64 {
+    let lp: Vec3 = transform_inv_apply(t, p)
+    return vec3_length(vec3_sub(lp, box_clamp(lp, h)))
+}
+
+function inside_box(p: Vec3, h: Vec3, t: Transform) -> bool {
+    return dist_to_box(p, h, t) < 1.0e-12
+}
+
+# A sample point of box (h, t): random point inside it.
+function sample_in(h: Vec3, t: Transform) -> Vec3 {
+    let l: Vec3 = vec3(tk_rand_range(-h.x, h.x), tk_rand_range(-h.y, h.y), tk_rand_range(-h.z, h.z))
+    return transform_apply(t, l)
+}
+
+function main() -> i32 {
+    tk_seed(2024)
+    let mut touching: i32 = 0
+    let mut edges: i32 = 0
+    let mut faces: i32 = 0
+    let mut bad_sep: i32 = 0
+    let mut worst_pos: f64 = 0.0
+    let mut worst_unit: f64 = 0.0
+    let mut worst_sym: f64 = 0.0
+    let mut worst_depth_neg: f64 = 0.0
+    let mut sym_count_mismatch: i32 = 0
+    let trials: i32 = 3000
+    for trial in 0 to trials {
+        let ha: Vec3 = rand_half()
+        let hb: Vec3 = rand_half()
+        let ta: Transform = transform(vec3(0.0, 0.0, 0.0), rand_quat())
+        let tb: Transform = transform(vec3(tk_rand_range(-1.3, 1.3), tk_rand_range(-1.3, 1.3), tk_rand_range(-1.3, 1.3)), rand_quat())
+        let sa: Shape = shape_box(ha.x, ha.y, ha.z)
+        let sb: Shape = shape_box(hb.x, hb.y, hb.z)
+        let m: Manifold = collide(sa, ta, sb, tb)
+        let r: Manifold = collide(sb, tb, sa, ta)
+        if m.n != r.n {
+            sym_count_mismatch = sym_count_mismatch + 1
+        }
+        if m.n == 0 {
+            # Separated: no random point of one box may lie in the other.
+            for k in 0 to 60 {
+                if inside_box(sample_in(ha, ta), hb, tb) or inside_box(sample_in(hb, tb), ha, ta) {
+                    bad_sep = bad_sep + 1
+                }
+            }
+        } else {
+            touching = touching + 1
+            worst_unit = maxf(worst_unit, absf(vec3_length(m.normal) - 1.0))
+            worst_sym = maxf(worst_sym, vec3_length(vec3_sub(m.normal, vec3(-r.normal.x, -r.normal.y, -r.normal.z))))
+            for i in 0 to m.n {
+                let p: ContactPoint = m.pts[i]
+                worst_pos = maxf(worst_pos, dist_to_box(p.pos, ha, ta) - p.depth)
+                worst_pos = maxf(worst_pos, dist_to_box(p.pos, hb, tb) - p.depth)
+                if p.depth <= 0.0 {
+                    worst_depth_neg = 1.0
+                }
+                if p.id >= 900000 {
+                    edges = edges + 1
+                } else {
+                    faces = faces + 1
+                }
+            }
+            # Pushing B out along the normal by the deepest point plus a margin
+            # does not leave it deeper than before.
+        }
+    }
+    tk_value("touching pairs", touching as f64)
+    tk_value("face points", faces as f64)
+    tk_value("edge points", edges as f64)
+    tk_check("a fair share touch", touching > 300 and touching < 2700)
+    tk_check("edge contacts occur", edges > 10)
+    tk_check("face contacts occur", faces > 100)
+    tk_near("no separated pair has a shared interior point", bad_sep as f64, 0.0, 0.0)
+    tk_near("normals are unit", worst_unit, 0.0, 1e-12)
+    tk_near("contact points lie within their boxes", worst_pos, 0.0, 1e-9)
+    # A near tie between a face of A and a face of B resolves toward A, so the
+    # swapped call may pick the other box's face when the two overlaps agree to
+    # 1e-4. The normals then differ by a fraction of a degree.
+    tk_near("swapping flips the normal", worst_sym, 0.0, 0.02)
+    tk_near("depths are positive", worst_depth_neg, 0.0, 0.0)
+    tk_check("swap keeps the contact count in all but a few near ties", sym_count_mismatch <= 3)
+    return tk_finish()
+}

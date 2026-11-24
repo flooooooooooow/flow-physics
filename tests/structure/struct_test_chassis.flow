@@ -1,0 +1,147 @@
+# Chassis stiffness, modes and load transfer.
+import structure.struct_fem { struct_pi, struct_f64s, struct_check_rel, struct_check_range, struct_check, struct_finish, struct_line, struct_num, struct_abs, StructModel, struct_model_new, struct_add_node, struct_add_frame, struct_add_spring, struct_add_mass, struct_fix, struct_fix_all, struct_load, struct_solve_static, struct_modes, struct_modes_free }
+import structure.struct_models { StructChassisSpec, StructLLT, struct_spec_tubeframe, struct_chassis_build, struct_chassis_torsion, struct_chassis_bending, struct_chassis_modes, struct_monocoque_build, struct_monocoque_j, struct_load_transfer }
+
+function main() -> i32 {
+    struct_line("== Monocoque as a closed thin-walled beam: torsion K = G J / L (Bredt-Batho), bending EI")
+    let len: f64 = 2.4
+    let w: f64 = 0.7
+    let h: f64 = 0.5
+    let t: f64 = 0.002
+    let e: f64 = 70.0e9
+    let g: f64 = 26.0e9
+    let mc: StructModel = struct_monocoque_build(len, w, h, t, e, g, 2700.0, 12)
+    struct_fix_all(mc, 0)
+    struct_load(mc, 12, 3, 1000.0)
+    struct_solve_static(mc)
+    let j: f64 = struct_monocoque_j(w, h, t)
+    struct_check_rel("torsional stiffness vs G J / L", 1000.0 / mc.u[6 * 12 + 3], g * j / len, 1.0e-8)
+    struct_num("monocoque K_t in kN m per degree", g * j / len / 1000.0 * struct_pi() / 180.0)
+
+    struct_line("== Free-free modes of the uniform monocoque beam")
+    let mf: StructModel = struct_monocoque_build(len, w, h, t, e, g, 2700.0, 24)
+    let hz: ptr<f64> = struct_f64s(8)
+    let phi: ptr<f64> = struct_f64s(1)
+    struct_modes_free(mf, 4, hz, phi)
+    struct_num("mode 1 (Hz)", hz[0])
+    struct_num("mode 2 (Hz)", hz[1])
+    let a: f64 = 2.0 * t * ((w - t) + (h - t))
+    let iy: f64 = (w * h * h * h - (w - 2.0 * t) * (h - 2.0 * t) * (h - 2.0 * t) * (h - 2.0 * t)) / 12.0
+    let iz: f64 = (h * w * w * w - (h - 2.0 * t) * (w - 2.0 * t) * (w - 2.0 * t) * (w - 2.0 * t)) / 12.0
+    # Free-free beam: beta1 L = 4.7300407 (Rao, Mechanical Vibrations, table 8.1). The vertical bending
+    # mode (stiffer I about y if h < w? the smaller I gives the lower frequency).
+    let imin: f64 = if iy < iz { iy } else { iz }
+    let f1: f64 = 4.7300407 * 4.7300407 / (2.0 * struct_pi() * len * len) * sqrt(e * imin / (2700.0 * a))
+    struct_check_rel("first free-free torsion mode, sqrt(G/rho)/(2 L)", hz[0], sqrt(g / 2700.0) / (2.0 * len), 0.5)
+    struct_check_rel("first free-free bending mode, beta L = 4.7300", hz[1], f1, 0.5)
+    struct_num("lowest elastic modes (Hz)", hz[0])
+    struct_check_range("modes ascending", hz[1] - hz[0], 0.0, 1.0e9)
+
+    struct_line("== Lumped mass on a cantilever: f = sqrt(3 E I / (L^3 (m + 33/140 m_beam))) / (2 pi)")
+    let d: f64 = 0.03
+    let ii: f64 = struct_pi() * d * d * d * d / 64.0
+    let aa: f64 = struct_pi() * d * d / 4.0
+    let cl: StructModel = struct_model_new(12, 12, 1)
+    for k in 0 to 11 {
+        struct_add_node(cl, 0.9 * (k as f64) / 10.0, 0.0, 0.0)
+    }
+    for k in 0 to 10 {
+        struct_add_frame(cl, k, k + 1, 210.0e9, 80.0e9, aa, ii, ii, 2.0 * ii, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    }
+    struct_fix_all(cl, 0)
+    struct_add_mass(cl, 10, 20.0)
+    let hz2: ptr<f64> = struct_f64s(4)
+    let ph2: ptr<f64> = struct_f64s(4 * 66)
+    struct_modes(cl, 2, hz2, ph2)
+    let mb: f64 = 7850.0 * aa * 0.9
+    struct_check_rel("tip mass cantilever, first mode (Rayleigh effective mass)", hz2[0], sqrt(3.0 * 210.0e9 * ii / (0.9 * 0.9 * 0.9 * (20.0 + 33.0 / 140.0 * mb))) / (2.0 * struct_pi()), 1.0)
+
+    struct_line("== Tube space frame")
+    let sp: StructChassisSpec = struct_spec_tubeframe()
+    let kt: f64 = struct_chassis_torsion(sp)
+    let kb: f64 = struct_chassis_bending(sp)
+    struct_num("torsional stiffness (kN m per degree)", kt / 1000.0 * struct_pi() / 180.0)
+    struct_num("bending stiffness (kN per mm)", kb / 1.0e6)
+    struct_check_range("torsional stiffness is positive and finite", kt, 1.0e3, 1.0e9)
+    let mut nobrace: StructChassisSpec = struct_spec_tubeframe()
+    nobrace.side_braces = 0
+    nobrace.top_braces = 0
+    let kt0: f64 = struct_chassis_torsion(nobrace)
+    let mut sideonly: StructChassisSpec = struct_spec_tubeframe()
+    sideonly.top_braces = 0
+    struct_num("torsional stiffness, no diagonals (kN m per degree)", kt0 / 1000.0 * struct_pi() / 180.0)
+    struct_num("torsional stiffness, side diagonals only (kN m per degree)", struct_chassis_torsion(sideonly) / 1000.0 * struct_pi() / 180.0)
+    struct_check("diagonals on all four faces raise the torsional stiffness at least 3 times", kt > 3.0 * kt0)
+    let mut stiff: StructChassisSpec = struct_spec_tubeframe()
+    stiff.e = 2.0 * sp.e
+    stiff.g = 2.0 * sp.g
+    struct_check_rel("doubling E and G doubles K_t (linearity)", struct_chassis_torsion(stiff), 2.0 * kt, 1.0e-8)
+    let mut big: StructChassisSpec = struct_spec_tubeframe()
+    big.wheelbase = 2.0 * sp.wheelbase
+    big.track = 2.0 * sp.track
+    big.height = 2.0 * sp.height
+    big.tube_d = 2.0 * sp.tube_d
+    big.tube_t = 2.0 * sp.tube_t
+    struct_check_rel("geometric similarity: K_t scales with the cube of the scale factor", struct_chassis_torsion(big), 8.0 * kt, 1.0e-6)
+    struct_check_rel("bending stiffness scales with the scale factor", struct_chassis_bending(big), 2.0 * kb, 1.0e-6)
+    let fz: ptr<f64> = struct_f64s(8)
+    struct_chassis_modes(sp, fz)
+    struct_num("lowest free-free elastic mode (Hz)", fz[0])
+    struct_num("second elastic mode (Hz)", fz[1])
+    struct_num("third elastic mode (Hz)", fz[2])
+    struct_check_range("first free-free frequency is in a plausible range (Hz)", fz[0], 5.0, 400.0)
+
+    struct_line("== Load transfer with a flexible chassis: closed form limits")
+    let kf: f64 = 60000.0
+    let kr: f64 = 40000.0
+    let rigid: StructLLT = struct_load_transfer(kf, kr, 1.0e15, 0.5, 20000.0, 1.5, 1.5)
+    struct_check_rel("rigid chassis LLTD front = kf / (kf + kr)", rigid.lltd_front, kf / (kf + kr), 1.0e-6)
+    let soft: StructLLT = struct_load_transfer(kf, kr, 1.0e-3, 0.5, 20000.0, 1.5, 1.5)
+    struct_check_rel("zero chassis stiffness: LLTD front = applied front fraction", soft.lltd_front, 0.5, 1.0e-6)
+    let mid: StructLLT = struct_load_transfer(kf, kr, 50000.0, 0.5, 20000.0, 1.5, 1.5)
+    struct_check_rel("axle moments add to the roll moment", mid.d_wf * 1.5 + mid.d_wr * 1.5, 20000.0, 1.0e-9)
+    struct_check("a flexible chassis moves transfer from the stiffer-rolling axle toward the applied split", mid.lltd_front < rigid.lltd_front and mid.lltd_front > soft.lltd_front)
+    struct_check_range("shifts at the rigid limit vanish (N)", rigid.shift_front, -1.0e-3, 1.0e-3)
+    struct_check_rel("front and rear shifts are equal and opposite for equal tracks", mid.shift_front + mid.shift_rear + 1.0, 1.0, 1.0e-9)
+
+    struct_line("== Load transfer: finite element chassis against the closed form with the measured K_c")
+    # Wheel springs at the four lower nodes: roll stiffness kf = 2 k (T/2)^2 = k T^2 / 2.
+    let ns: i32 = sp.nstations
+    let mut cm: StructChassisSpec = struct_spec_tubeframe()
+    cm.payload_kg = 0.0
+    let m: StructModel = struct_chassis_build(cm)
+    let tw: f64 = cm.track
+    let kroll_f: f64 = 90000.0
+    let kroll_r: f64 = 60000.0
+    let kwf: f64 = 2.0 * kroll_f / (tw * tw)
+    let kwr: f64 = 2.0 * kroll_r / (tw * tw)
+    struct_add_spring(m, 0, 2, -1, 0, kwf)
+    struct_add_spring(m, 1, 2, -1, 0, kwf)
+    struct_add_spring(m, 4 * ns, 2, -1, 0, kwr)
+    struct_add_spring(m, 4 * ns + 1, 2, -1, 0, kwr)
+    struct_fix(m, 0, 0)
+    struct_fix(m, 0, 1)
+    struct_fix(m, 1, 1)
+    struct_fix(m, 4 * ns, 0)
+    struct_fix(m, 4 * ns, 1)
+    struct_fix(m, 4 * ns + 1, 1)
+    let mroll: f64 = 12000.0
+    let af: f64 = 0.45
+    struct_load(m, 0, 2, af * mroll / tw)
+    struct_load(m, 1, 2, -af * mroll / tw)
+    struct_load(m, 4 * ns, 2, (1.0 - af) * mroll / tw)
+    struct_load(m, 4 * ns + 1, 2, -(1.0 - af) * mroll / tw)
+    struct_solve_static(m)
+    let phif: f64 = (m.u[6 * 0 + 2] - m.u[6 * 1 + 2]) / tw
+    let phir: f64 = (m.u[6 * (4 * ns) + 2] - m.u[6 * (4 * ns + 1) + 2]) / tw
+    let cf: StructLLT = struct_load_transfer(kroll_f, kroll_r, kt, af, mroll, tw, tw)
+    struct_num("FE front roll angle (rad)", phif)
+    struct_num("closed form front roll angle (rad)", cf.phi_f)
+    struct_num("FE rear roll angle (rad)", phir)
+    struct_num("closed form rear roll angle (rad)", cf.phi_r)
+    struct_check_rel("front roll angle, FE vs closed form with the measured K_c", phif, cf.phi_f, 10.0)
+    struct_check_rel("rear roll angle, FE vs closed form with the measured K_c", phir, cf.phi_r, 10.0)
+    let lltd_fe: f64 = kroll_f * phif / mroll
+    struct_check_rel("front load transfer share, FE vs closed form", lltd_fe, cf.lltd_front, 5.0)
+    return struct_finish()
+}

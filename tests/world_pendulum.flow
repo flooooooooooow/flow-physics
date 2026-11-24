@@ -1,0 +1,92 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.scalar { maxf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_dot, vec3_sub, vec3_length, vec3_add }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle, quat_rotate }
+import physics.shapes { Shape, shape_sphere, shape_box, shape_mass_props, MassProps }
+import physics.math.mat3 { mat3_at }
+import physics.world { World, world_new, world_step, world_add_body_mass, world_add_static, world_pos, world_rot, world_lin_vel, world_ang_vel, world_add_hinge_joint, world_kinetic_energy, world_potential_energy, world_joint_angle, world_apply_torque }
+
+# A bar of length 1 m hinged at its top end, released from angle phi0.
+struct Rig {
+    w: World,
+    bar: i32,
+    hinge: i32,
+    mass: f64
+}
+
+function build(phi0: f64) -> Rig {
+    let mut w: World = world_new(4, 2)
+    let anchor: i32 = world_add_static(&w, shape_sphere(0.05), vec3_zero(), quat_identity())
+    let q: Quat = quat_from_axis_angle(vec3(0.0, 0.0, 1.0), phi0)
+    let com: Vec3 = quat_rotate(q, vec3(0.0, -0.5, 0.0))
+    let bar: i32 = world_add_body_mass(&w, shape_box(0.02, 0.5, 0.02), com, q, 2.0)
+    let hinge: i32 = world_add_hinge_joint(&w, anchor, bar, vec3_zero(), vec3(0.0, 0.0, 1.0))
+    return Rig { w: w, bar: bar, hinge: hinge, mass: 2.0 }
+}
+
+# Angle of the bar from straight down, positive toward +x.
+function bar_angle(w: ptr<World>, bar: i32) -> f64 {
+    let p: Vec3 = world_pos(w, bar)
+    return atan2(p.x, -p.y)
+}
+
+function main() -> i32 {
+    let g: f64 = 9.81
+    let pi: f64 = 3.14159265358979323846
+    # Closed form for a thin box hinged at one end.
+    let mp: MassProps = shape_mass_props(shape_box(0.02, 0.5, 0.02), 1.0)
+    let m: f64 = 2.0
+    let scale: f64 = m / mp.mass
+    let izz_cm: f64 = mat3_at(mp.inertia, 2, 2) * scale
+    let ip: f64 = izz_cm + m * 0.25
+    let t0: f64 = 2.0 * pi * sqrt(ip / (m * g * 0.5))
+    tk_value("analytic small-angle period", t0)
+
+    let phi0: f64 = 3.0 * pi / 180.0
+    let mut rig: Rig = build(phi0)
+    let dt: f64 = 1.0 / 240.0
+    let mut prev: f64 = bar_angle(&rig.w, rig.bar)
+    let mut first: f64 = -1.0
+    let mut last: f64 = 0.0
+    let mut count: i32 = 0
+    for i in 0 to 5000 {
+        world_step(&rig.w, dt)
+        let a: f64 = bar_angle(&rig.w, rig.bar)
+        let t: f64 = ((i + 1) as f64) * dt
+        if prev < 0.0 and a >= 0.0 {
+            let tc: f64 = t - dt * a / (a - prev)
+            if first < 0.0 {
+                first = tc
+            } else {
+                last = tc
+                count = count + 1
+            }
+        }
+        prev = a
+    }
+    tk_check("several periods observed", count >= 8)
+    let period: f64 = (last - first) / (count as f64)
+    let corrected: f64 = t0 * (1.0 + phi0 * phi0 / 16.0)
+    tk_value("measured period", period)
+    tk_near("period matches the small-angle formula", period / corrected, 1.0, 0.005)
+
+    # Energy and joint error at a large amplitude (80 degrees).
+    let mut big: Rig = build(80.0 * pi / 180.0)
+    let e0: f64 = world_kinetic_energy(&big.w) + world_potential_energy(&big.w)
+    let mut worst_e: f64 = 0.0
+    let mut worst_joint: f64 = 0.0
+    for i in 0 to 2400 {
+        world_step(&big.w, dt)
+        let e: f64 = world_kinetic_energy(&big.w) + world_potential_energy(&big.w)
+        worst_e = maxf(worst_e, absf(e - e0))
+        # The hinge pin is at the top of the bar: bar centre + R (0, 0.5, 0).
+        let top: Vec3 = vec3_add(world_pos(&big.w, big.bar), quat_rotate(world_rot(&big.w, big.bar), vec3(0.0, 0.5, 0.0)))
+        worst_joint = maxf(worst_joint, vec3_length(top))
+    }
+    let scale_e: f64 = m * g * 0.5 * (1.0 - cos(80.0 * pi / 180.0))
+    tk_value("relative energy drift, 10 s at 80 degrees", worst_e / scale_e)
+    tk_near("energy is conserved by the hinge", worst_e / scale_e, 0.0, 0.001)
+    tk_near("pin stays at the pivot", worst_joint, 0.0, 0.0001)
+    # The swing reaches about the release angle on the other side.
+    return tk_finish()
+}

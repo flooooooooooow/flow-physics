@@ -1,0 +1,120 @@
+# @module physics.broadphase
+# Sweep and prune on the x axis.
+#
+# Why sweep and prune: bodies in a rigid-body scene move a little each step,
+# so the order of their x intervals barely changes. An insertion sort over the
+# previous order is close to linear, and the sweep that follows touches only
+# pairs whose x intervals overlap. A uniform grid needs a cell size chosen
+# against the largest body and degrades with mixed sizes. Sweep and prune has
+# no tuning parameter and handles any mix of sizes.
+#
+# Bounding boxes live in flat arrays: lo[3 * i + axis], hi[3 * i + axis].
+# `order` holds body indices sorted by lo x and persists between calls.
+# Pairs come back as i64 keys a * PAIR_SHIFT + b with a < b, sorted, so the
+# result does not depend on the order the sweep found them in.
+
+export const PAIR_SHIFT: i64 = 1048576
+
+export function pair_a(key: i64) -> i32 {
+    return (key / PAIR_SHIFT) as i32
+}
+
+export function pair_b(key: i64) -> i32 {
+    return (key % PAIR_SHIFT) as i32
+}
+
+export function pair_key(a: i32, b: i32) -> i64 {
+    if a < b {
+        return (a as i64) * PAIR_SHIFT + (b as i64)
+    }
+    return (b as i64) * PAIR_SHIFT + (a as i64)
+}
+
+# Identity order 0, 1, ..., n - 1.
+export function bp_reset_order(order: ptr<i32>, n: i32) -> void {
+    for i in 0 to n {
+        order[i] = i
+    }
+}
+
+# Insertion sort of `order` by lo x. Stable, so equal keys keep their order.
+export function bp_sort(lo: ptr<f64>, order: ptr<i32>, n: i32) -> void {
+    for i in 1 to n {
+        let cur: i32 = order[i]
+        let key: f64 = lo[3 * cur]
+        let mut j: i32 = i - 1
+        while j >= 0 and lo[3 * order[j]] > key {
+            order[j + 1] = order[j]
+            j = j - 1
+        }
+        order[j + 1] = cur
+    }
+}
+
+function sift_down(a: ptr<i64>, start: i32, end: i32) -> void {
+    let mut root: i32 = start
+    while 2 * root + 1 < end {
+        let mut child: i32 = 2 * root + 1
+        if child + 1 < end and a[child] < a[child + 1] {
+            child = child + 1
+        }
+        if a[root] < a[child] {
+            let tmp: i64 = a[root]
+            a[root] = a[child]
+            a[child] = tmp
+            root = child
+        } else {
+            return
+        }
+    }
+}
+
+# In-place heap sort of i64 keys, ascending.
+export function sort_keys(a: ptr<i64>, n: i32) -> void {
+    if n < 2 {
+        return
+    }
+    let mut start: i32 = n / 2 - 1
+    while start >= 0 {
+        sift_down(a, start, n)
+        start = start - 1
+    }
+    let mut end: i32 = n - 1
+    while end > 0 {
+        let tmp: i64 = a[0]
+        a[0] = a[end]
+        a[end] = tmp
+        sift_down(a, 0, end)
+        end = end - 1
+    }
+}
+
+# Find every overlapping pair among the n boxes listed in `order`. A pair is
+# skipped when neither body is active (both static or both asleep). Writes up
+# to `cap` keys into `out` and returns the count, sorted ascending.
+export function bp_find_pairs(lo: ptr<f64>, hi: ptr<f64>, active: ptr<i32>, order: ptr<i32>, n: i32, out: ptr<i64>, cap: i32) -> i32 {
+    bp_sort(lo, order, n)
+    let mut count: i32 = 0
+    for ii in 0 to n {
+        let i: i32 = order[ii]
+        let hix: f64 = hi[3 * i]
+        let mut jj: i32 = ii + 1
+        while jj < n {
+            let j: i32 = order[jj]
+            if lo[3 * j] > hix {
+                break
+            }
+            if (active[i] != 0 or active[j] != 0)
+                and lo[3 * i + 1] <= hi[3 * j + 1] and lo[3 * j + 1] <= hi[3 * i + 1]
+                and lo[3 * i + 2] <= hi[3 * j + 2] and lo[3 * j + 2] <= hi[3 * i + 2] {
+                if count < cap {
+                    out[count] = pair_key(i, j)
+                    count = count + 1
+                }
+            }
+            jj = jj + 1
+        }
+    }
+    sort_keys(out, count)
+    return count
+}

@@ -1,0 +1,106 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.scalar { maxf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_length, vec3_dot }
+import physics.math.quat { Quat, quat_identity }
+import physics.shapes { shape_sphere, shape_box }
+import physics.world { World, world_new, world_step, world_add_body_mass, world_add_static, world_pos, world_rot, world_lin_vel, world_ang_vel, world_set_ang_vel, world_add_suspension, world_joint_slide, world_apply_force, world_joint_set_limits, world_joint_set_motor }
+
+function main() -> i32 {
+    let pi: f64 = 3.14159265358979323846
+    let g: f64 = 9.81
+    let dt: f64 = 1.0 / 240.0
+    let m: f64 = 10.0
+    let k: f64 = 4000.0
+    let c: f64 = 40.0
+
+    let mut w: World = world_new(8, 4)
+    w.sleeping_enabled = 0
+    let chassis: i32 = world_add_static(&w, shape_box(0.5, 0.1, 0.5), vec3_zero(), quat_identity())
+    let hub: i32 = world_add_body_mass(&w, shape_sphere(0.2), vec3(0.0, -0.5, 0.0), quat_identity(), m)
+    let sj: i32 = world_add_suspension(&w, chassis, hub, vec3_zero(), vec3(0.0, -0.5, 0.0), vec3(0.0, -1.0, 0.0), vec3(1.0, 0.0, 0.0), k, c)
+
+    # Released at the unstretched length, the hub oscillates about the static
+    # deflection m g / k with the damped natural frequency.
+    let s_eq: f64 = 0.5 + m * g / k
+    let w0: f64 = sqrt(k / m)
+    let zeta: f64 = c / (2.0 * sqrt(k * m))
+    let wd: f64 = w0 * sqrt(1.0 - zeta * zeta)
+    let mut prev: f64 = world_joint_slide(&w, sj) - s_eq
+    let mut crossings: i32 = 0
+    let mut t_first: f64 = -1.0
+    let mut t_last: f64 = 0.0
+    let mut peak1: f64 = 0.0
+    let mut peak2: f64 = 0.0
+    let mut seen_peak: i32 = 0
+    let mut worst_lat: f64 = 0.0
+    let mut x: f64 = 0.0
+    for step in 0 to 2400 {
+        world_step(&w, dt)
+        let t: f64 = ((step + 1) as f64) * dt
+        x = world_joint_slide(&w, sj) - s_eq
+        let p: Vec3 = world_pos(&w, hub)
+        worst_lat = maxf(worst_lat, maxf(absf(p.x), absf(p.z)))
+        if prev < 0.0 and x >= 0.0 {
+            let tc: f64 = t - dt * x / (x - prev)
+            if t_first < 0.0 {
+                t_first = tc
+            } else {
+                t_last = tc
+                crossings = crossings + 1
+            }
+        }
+        prev = x
+    }
+    tk_check("oscillation observed", crossings >= 5)
+    let period: f64 = (t_last - t_first) / (crossings as f64)
+    tk_value("measured period", period)
+    tk_near("suspension period matches the damped natural frequency", period, 2.0 * pi / wd, 0.03 * 2.0 * pi / wd)
+    tk_near("hub stays on the axis", worst_lat, 0.0, 1e-3)
+    # Long after the transient the hub sits at the static deflection.
+    tk_near("settles at m g / k", x, 0.0, 5e-4)
+
+    # Equilibrium with a heavier load (no oscillation check): m g / k scales.
+    let mut w2: World = world_new(8, 4)
+    w2.sleeping_enabled = 0
+    let ch2: i32 = world_add_static(&w2, shape_box(0.5, 0.1, 0.5), vec3_zero(), quat_identity())
+    let hub2: i32 = world_add_body_mass(&w2, shape_sphere(0.2), vec3(0.0, -0.5, 0.0), quat_identity(), 40.0)
+    let sj2: i32 = world_add_suspension(&w2, ch2, hub2, vec3_zero(), vec3(0.0, -0.5, 0.0), vec3(0.0, -1.0, 0.0), vec3(1.0, 0.0, 0.0), 8000.0, 400.0)
+    for step in 0 to 2400 {
+        world_step(&w2, dt)
+    }
+    tk_near("static deflection of a 40 kg hub on 8000 N/m", world_joint_slide(&w2, sj2), 0.5 + 40.0 * g / 8000.0, 1e-3)
+
+    # Travel limit: the hub cannot compress past the bump stop.
+    let mut w3: World = world_new(8, 4)
+    w3.sleeping_enabled = 0
+    let ch3: i32 = world_add_static(&w3, shape_box(0.5, 0.1, 0.5), vec3_zero(), quat_identity())
+    let hub3: i32 = world_add_body_mass(&w3, shape_sphere(0.2), vec3(0.0, -0.5, 0.0), quat_identity(), 10.0)
+    let sj3: i32 = world_add_suspension(&w3, ch3, hub3, vec3_zero(), vec3(0.0, -0.5, 0.0), vec3(0.0, -1.0, 0.0), vec3(1.0, 0.0, 0.0), 1000.0, 20.0)
+    world_joint_set_limits(&w3, sj3, 0.4, 0.6)
+    let mut max_s: f64 = 0.0
+    for step in 0 to 2400 {
+        world_step(&w3, dt)
+        max_s = maxf(max_s, world_joint_slide(&w3, sj3))
+    }
+    tk_value("hub stretch with a 0.6 m limit", max_s)
+    tk_check("the extension limit holds", max_s < 0.6 + 0.01)
+
+    # The hub spins freely about its axle, and a motor drives it.
+    let mut w4: World = world_new(8, 4)
+    w4.sleeping_enabled = 0
+    let ch4: i32 = world_add_static(&w4, shape_box(0.5, 0.1, 0.5), vec3_zero(), quat_identity())
+    let hub4: i32 = world_add_body_mass(&w4, shape_sphere(0.2), vec3(0.0, -0.5, 0.0), quat_identity(), 10.0)
+    let sj4: i32 = world_add_suspension(&w4, ch4, hub4, vec3_zero(), vec3(0.0, -0.5, 0.0), vec3(0.0, -1.0, 0.0), vec3(1.0, 0.0, 0.0), 4000.0, 400.0)
+    world_set_ang_vel(&w4, hub4, vec3(30.0, 0.0, 0.0))
+    for step in 0 to 480 {
+        world_step(&w4, dt)
+    }
+    tk_near("free spin about the axle persists", world_ang_vel(&w4, hub4).x, 30.0, 1e-6)
+    tk_near("no spin about other axes", vec3_length(vec3(0.0, world_ang_vel(&w4, hub4).y, world_ang_vel(&w4, hub4).z)), 0.0, 1e-6)
+    world_joint_set_motor(&w4, sj4, 60.0, 100.0)
+    for step in 0 to 480 {
+        world_step(&w4, dt)
+    }
+    tk_near("motor drives the axle", world_ang_vel(&w4, hub4).x, 60.0, 0.01)
+    return tk_finish()
+}

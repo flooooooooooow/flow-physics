@@ -1,0 +1,44 @@
+# @module physics.math.scalar
+# Scalar helpers shared by the math and collision code.
+
+export function minf(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function maxf(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+export function absf(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}
+
+export function signf(x: f64) -> f64 {
+    if x < 0.0 {
+        return -1.0
+    }
+    return 1.0
+}
+
+export function sqr(x: f64) -> f64 {
+    return x * x
+}

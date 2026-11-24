@@ -1,0 +1,180 @@
+# @module physics.math.quat
+# Unit quaternion orientation, scalar part first: q = w + xi + yj + zk.
+# The rotation of a vector is q v q*. Angular velocity is a world-frame vector.
+
+import physics.math.vec3 { Vec3, vec3, vec3_add, vec3_scale, vec3_cross, vec3_dot, vec3_length, vec3_normalize }
+import physics.math.mat3 { Mat3, mat3_rows }
+
+export struct Quat {
+    w: f64,
+    x: f64,
+    y: f64,
+    z: f64
+}
+
+export function quat(w: f64, x: f64, y: f64, z: f64) -> Quat {
+    return Quat { w: w, x: x, y: y, z: z }
+}
+
+export function quat_identity() -> Quat {
+    return Quat { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }
+}
+
+export function quat_conj(q: Quat) -> Quat {
+    return Quat { w: q.w, x: -q.x, y: -q.y, z: -q.z }
+}
+
+export function quat_dot(a: Quat, b: Quat) -> f64 {
+    return a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+export function quat_length(q: Quat) -> f64 {
+    return sqrt(quat_dot(q, q))
+}
+
+# Renormalise. A quaternion shorter than 1e-300 becomes the identity.
+export function quat_normalize(q: Quat) -> Quat {
+    let l: f64 = quat_length(q)
+    if l < 1.0e-300 {
+        return quat_identity()
+    }
+    let s: f64 = 1.0 / l
+    return Quat { w: q.w * s, x: q.x * s, y: q.y * s, z: q.z * s }
+}
+
+# Hamilton product a * b. Applying a*b to a vector rotates by b first, then a.
+export function quat_mul(a: Quat, b: Quat) -> Quat {
+    return Quat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+    }
+}
+
+export function quat_from_axis_angle(axis: Vec3, angle: f64) -> Quat {
+    let u: Vec3 = vec3_normalize(axis)
+    let h: f64 = 0.5 * angle
+    let s: f64 = sin(h)
+    return Quat { w: cos(h), x: u.x * s, y: u.y * s, z: u.z * s }
+}
+
+# Exponential map of a rotation vector (axis times angle).
+export function quat_exp(rv: Vec3) -> Quat {
+    let theta: f64 = vec3_length(rv)
+    let h: f64 = 0.5 * theta
+    let mut k: f64 = 0.5
+    if theta > 1.0e-6 {
+        k = sin(h) / theta
+    } else {
+        k = 0.5 - theta * theta / 48.0
+    }
+    return Quat { w: cos(h), x: rv.x * k, y: rv.y * k, z: rv.z * k }
+}
+
+# Rotation vector of a unit quaternion, the inverse of quat_exp. The result
+# has angle in [0, pi].
+export function quat_log(q: Quat) -> Vec3 {
+    let mut qq: Quat = q
+    if q.w < 0.0 {
+        qq = Quat { w: -q.w, x: -q.x, y: -q.y, z: -q.z }
+    }
+    let s: f64 = sqrt(qq.x * qq.x + qq.y * qq.y + qq.z * qq.z)
+    if s < 1.0e-12 {
+        return vec3(2.0 * qq.x, 2.0 * qq.y, 2.0 * qq.z)
+    }
+    let angle: f64 = 2.0 * atan2(s, qq.w)
+    let k: f64 = angle / s
+    return vec3(qq.x * k, qq.y * k, qq.z * k)
+}
+
+# Rotate v by q (q need not be exactly unit-length but should be close).
+export function quat_rotate(q: Quat, v: Vec3) -> Vec3 {
+    let u: Vec3 = vec3(q.x, q.y, q.z)
+    let t: Vec3 = vec3_scale(vec3_cross(u, v), 2.0)
+    return vec3_add(vec3_add(v, vec3_scale(t, q.w)), vec3_cross(u, t))
+}
+
+# Rotate v by the inverse of q.
+export function quat_inv_rotate(q: Quat, v: Vec3) -> Vec3 {
+    return quat_rotate(quat_conj(q), v)
+}
+
+# Advance orientation q by world-frame angular velocity w over dt using the
+# exponential map, then renormalise. The result is exactly a rotation for any
+# dt, so large angular velocities do not shear the orientation.
+export function quat_integrate(q: Quat, w: Vec3, dt: f64) -> Quat {
+    let dq: Quat = quat_exp(vec3_scale(w, dt))
+    return quat_normalize(quat_mul(dq, q))
+}
+
+# Rotation matrix of a unit quaternion (rows).
+export function quat_to_mat3(q: Quat) -> Mat3 {
+    let xx: f64 = q.x * q.x
+    let yy: f64 = q.y * q.y
+    let zz: f64 = q.z * q.z
+    let xy: f64 = q.x * q.y
+    let xz: f64 = q.x * q.z
+    let yz: f64 = q.y * q.z
+    let wx: f64 = q.w * q.x
+    let wy: f64 = q.w * q.y
+    let wz: f64 = q.w * q.z
+    return mat3_rows(
+        vec3(1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)),
+        vec3(2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)),
+        vec3(2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy))
+    )
+}
+
+# Quaternion of a rotation matrix (Shepperd's method, largest-pivot branch).
+export function quat_from_mat3(m: Mat3) -> Quat {
+    let tr: f64 = m.r0.x + m.r1.y + m.r2.z
+    if tr > 0.0 {
+        let s: f64 = sqrt(tr + 1.0) * 2.0
+        return quat_normalize(Quat {
+            w: 0.25 * s,
+            x: (m.r2.y - m.r1.z) / s,
+            y: (m.r0.z - m.r2.x) / s,
+            z: (m.r1.x - m.r0.y) / s
+        })
+    }
+    if m.r0.x > m.r1.y and m.r0.x > m.r2.z {
+        let s: f64 = sqrt(1.0 + m.r0.x - m.r1.y - m.r2.z) * 2.0
+        return quat_normalize(Quat {
+            w: (m.r2.y - m.r1.z) / s,
+            x: 0.25 * s,
+            y: (m.r0.y + m.r1.x) / s,
+            z: (m.r0.z + m.r2.x) / s
+        })
+    }
+    if m.r1.y > m.r2.z {
+        let s: f64 = sqrt(1.0 + m.r1.y - m.r0.x - m.r2.z) * 2.0
+        return quat_normalize(Quat {
+            w: (m.r0.z - m.r2.x) / s,
+            x: (m.r0.y + m.r1.x) / s,
+            y: 0.25 * s,
+            z: (m.r1.z + m.r2.y) / s
+        })
+    }
+    let s: f64 = sqrt(1.0 + m.r2.z - m.r0.x - m.r1.y) * 2.0
+    return quat_normalize(Quat {
+        w: (m.r1.x - m.r0.y) / s,
+        x: (m.r0.z + m.r2.x) / s,
+        y: (m.r1.z + m.r2.y) / s,
+        z: 0.25 * s
+    })
+}
+
+# Normalised linear interpolation along the shorter arc.
+export function quat_nlerp(a: Quat, b: Quat, t: f64) -> Quat {
+    let mut sgn: f64 = 1.0
+    if quat_dot(a, b) < 0.0 {
+        sgn = -1.0
+    }
+    return quat_normalize(Quat {
+        w: a.w * (1.0 - t) + sgn * b.w * t,
+        x: a.x * (1.0 - t) + sgn * b.x * t,
+        y: a.y * (1.0 - t) + sgn * b.y * t,
+        z: a.z * (1.0 - t) + sgn * b.z * t
+    })
+}

@@ -1,0 +1,899 @@
+# @module physics.world
+# The simulation world: bodies, joints, stepping and queries.
+#
+# Usage:
+#   let mut w: World = world_new(256, 64)
+#   let ground: i32 = world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+#   let ball: i32 = world_add_body(&w, shape_sphere(0.5), vec3(0.0, 3.0, 0.0), quat_identity(), 1.0)
+#   world_step(&w, 1.0 / 120.0)
+#
+# A World holds raw buffers sized at creation, so it is a plain value that can
+# be copied, but copies share the buffers. Stepping is deterministic: every
+# loop runs in index order and no step reads a clock or a random source.
+#
+# Step order: wake joined bodies, integrate velocities (gravity, forces,
+# damping), refresh bounds, find pairs (sweep and prune), generate contacts,
+# warm start, iterate joints then contacts, integrate positions and
+# orientations, run the position pass on pseudo velocities, update sleeping.
+
+import physics.math.scalar { maxf, minf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_madd, vec3_length, vec3_length2, vec3_normalize, vec3_perp, vec3_neg }
+import physics.math.mat3 { Mat3, mat3_mul_vec }
+import physics.math.quat { Quat, quat_identity, quat_rotate, quat_inv_rotate, quat_integrate }
+import physics.math.transform { Transform, transform }
+import physics.shapes { Shape, MassProps, shape_mass_props, mass_props_static, shape_aabb, Aabb, SHAPE_PLANE }
+import physics.body { Body, BODY_STATIC, BODY_DYNAMIC, body_make, body_refresh_inertia, body_inertia_world, body_integrate_rotation, body_kinetic_energy, body_apply_impulse }
+import physics.contact { Manifold }
+import physics.contactsolver { ContactCon, CPoint, cc_make, cc_inherit, cc_prepare, cc_warm_start, cc_solve, cc_solve_position, cc_store }
+import physics.joints { Joint, joint_blank, joint_prepare, joint_warm_start, joint_solve, joint_solve_position, joint_trapezoid_bias, joint_angle, joint_slide, JOINT_BALL, JOINT_HINGE, JOINT_DISTANCE, JOINT_SUSPENSION }
+import physics.broadphase { bp_reset_order, bp_find_pairs, pair_a, pair_b, pair_key }
+import physics.narrowphase { collide }
+import physics.raycast { RayHit, ray_shape }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export struct World {
+    bodies: ptr<Body>,
+    n: i32,
+    cap: i32,
+    joints: ptr<Joint>,
+    nj: i32,
+    jcap: i32,
+    gravity: Vec3,
+    velocity_iters: i32,
+    position_iters: i32,
+    restitution_threshold: f64,
+    slop: f64,
+    erp: f64,
+    joint_erp: f64,
+    sleeping_enabled: i32,
+    sleep_lin: f64,
+    sleep_ang: f64,
+    sleep_after: f64,
+    aabb_margin: f64,
+    lo: ptr<f64>,
+    hi: ptr<f64>,
+    active: ptr<i32>,
+    order: ptr<i32>,
+    pairs: ptr<i64>,
+    pair_cap: i32,
+    cons: ptr<ContactCon>,
+    ncons: i32,
+    prev: ptr<ContactCon>,
+    nprev: i32,
+    uf: ptr<i32>,
+    isl_min: ptr<f64>,
+    jkeys: ptr<i64>,
+    njk: i32,
+    time: f64,
+    steps: i32,
+    stat_pairs: i32,
+    stat_points: i32
+}
+
+export function world_new(max_bodies: i32, max_joints: i32) -> World {
+    let pair_cap: i32 = max_bodies * 12 + 64
+    let nb: i64 = max_bodies as i64
+    let nbj: i64 = (max_joints + 1) as i64
+    return World {
+        bodies: calloc(nb, sizeof<Body>()) as ptr<Body>,
+        n: 0,
+        cap: max_bodies,
+        joints: calloc(nbj, sizeof<Joint>()) as ptr<Joint>,
+        nj: 0,
+        jcap: max_joints,
+        gravity: vec3(0.0, -9.81, 0.0),
+        velocity_iters: 20,
+        position_iters: 4,
+        restitution_threshold: 1.0,
+        slop: 0.005,
+        erp: 0.2,
+        joint_erp: 0.2,
+        sleeping_enabled: 1,
+        sleep_lin: 0.08,
+        sleep_ang: 0.15,
+        sleep_after: 0.5,
+        aabb_margin: 0.02,
+        lo: malloc(nb * 24) as ptr<f64>,
+        hi: malloc(nb * 24) as ptr<f64>,
+        active: calloc(nb, 4) as ptr<i32>,
+        order: calloc(nb, 4) as ptr<i32>,
+        pairs: malloc((pair_cap as i64) * 8) as ptr<i64>,
+        pair_cap: pair_cap,
+        cons: calloc(pair_cap as i64, sizeof<ContactCon>()) as ptr<ContactCon>,
+        ncons: 0,
+        prev: calloc(pair_cap as i64, sizeof<ContactCon>()) as ptr<ContactCon>,
+        nprev: 0,
+        uf: calloc(nb, 4) as ptr<i32>,
+        isl_min: calloc(nb, 8) as ptr<f64>,
+        jkeys: malloc(nbj * 8) as ptr<i64>,
+        njk: 0,
+        time: 0.0,
+        steps: 0,
+        stat_pairs: 0,
+        stat_points: 0
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Bodies
+# ---------------------------------------------------------------------------
+
+export function world_set_gravity(w: ptr<World>, g: Vec3) -> void {
+    w.gravity = g
+}
+
+function world_push_body(w: ptr<World>, b: Body) -> i32 {
+    if w.n >= w.cap {
+        return -1
+    }
+    let id: i32 = w.n
+    w.bodies[id] = b
+    w.order[id] = id
+    w.n = w.n + 1
+    body_refresh_inertia(&w.bodies[id])
+    world_update_aabb(w, id, 0.0)
+    return id
+}
+
+# Add a dynamic body of uniform density. Returns its index, or -1 when the
+# world is full.
+export function world_add_body(w: ptr<World>, shape: Shape, pos: Vec3, rot: Quat, density: f64) -> i32 {
+    let mp: MassProps = shape_mass_props(shape, density)
+    return world_push_body(w, body_make(BODY_DYNAMIC, shape, pos, rot, mp))
+}
+
+# Add a dynamic body with an explicit mass; inertia follows from the shape
+# and density that gives that mass.
+export function world_add_body_mass(w: ptr<World>, shape: Shape, pos: Vec3, rot: Quat, mass: f64) -> i32 {
+    let unit: MassProps = shape_mass_props(shape, 1.0)
+    let scale: f64 = mass / unit.mass
+    let mp: MassProps = shape_mass_props(shape, scale)
+    return world_push_body(w, body_make(BODY_DYNAMIC, shape, pos, rot, mp))
+}
+
+export function world_add_static(w: ptr<World>, shape: Shape, pos: Vec3, rot: Quat) -> i32 {
+    let mut b: Body = body_make(BODY_STATIC, shape, pos, rot, mass_props_static())
+    b.friction = 0.6
+    return world_push_body(w, b)
+}
+
+export function world_body_count(w: ptr<World>) -> i32 {
+    return w.n
+}
+
+export function world_pos(w: ptr<World>, id: i32) -> Vec3 {
+    return w.bodies[id].pos
+}
+
+export function world_rot(w: ptr<World>, id: i32) -> Quat {
+    return w.bodies[id].rot
+}
+
+export function world_lin_vel(w: ptr<World>, id: i32) -> Vec3 {
+    return w.bodies[id].lin_vel
+}
+
+export function world_ang_vel(w: ptr<World>, id: i32) -> Vec3 {
+    return w.bodies[id].ang_vel
+}
+
+export function world_is_sleeping(w: ptr<World>, id: i32) -> bool {
+    return w.bodies[id].sleeping != 0
+}
+
+export function world_mass(w: ptr<World>, id: i32) -> f64 {
+    return w.bodies[id].mass
+}
+
+export function world_transform(w: ptr<World>, id: i32) -> Transform {
+    return transform(w.bodies[id].pos, w.bodies[id].rot)
+}
+
+export function world_wake(w: ptr<World>, id: i32) -> void {
+    let b: ptr<Body> = &w.bodies[id]
+    if b.kind == BODY_DYNAMIC {
+        b.sleeping = 0
+        b.sleep_time = 0.0
+        w.active[id] = 1
+    }
+}
+
+export function world_set_pose(w: ptr<World>, id: i32, pos: Vec3, rot: Quat) -> void {
+    w.bodies[id].pos = pos
+    w.bodies[id].rot = rot
+    body_refresh_inertia(&w.bodies[id])
+    world_update_aabb(w, id, 0.0)
+    world_wake(w, id)
+}
+
+export function world_set_lin_vel(w: ptr<World>, id: i32, v: Vec3) -> void {
+    w.bodies[id].lin_vel = v
+    world_wake(w, id)
+}
+
+export function world_set_ang_vel(w: ptr<World>, id: i32, v: Vec3) -> void {
+    w.bodies[id].ang_vel = v
+    world_wake(w, id)
+}
+
+export function world_set_material(w: ptr<World>, id: i32, friction: f64, restitution: f64) -> void {
+    w.bodies[id].friction = friction
+    w.bodies[id].restitution = restitution
+}
+
+export function world_set_damping(w: ptr<World>, id: i32, linear: f64, angular: f64) -> void {
+    w.bodies[id].linear_damping = linear
+    w.bodies[id].angular_damping = angular
+}
+
+export function world_set_gravity_scale(w: ptr<World>, id: i32, s: f64) -> void {
+    w.bodies[id].gravity_scale = s
+}
+
+# Bodies in the same non-zero group do not collide with each other.
+export function world_set_group(w: ptr<World>, id: i32, group: i32) -> void {
+    w.bodies[id].group = group
+}
+
+export function world_set_user(w: ptr<World>, id: i32, user: i32) -> void {
+    w.bodies[id].user = user
+}
+
+export function world_apply_force(w: ptr<World>, id: i32, f: Vec3) -> void {
+    w.bodies[id].force = vec3_add(w.bodies[id].force, f)
+    world_wake(w, id)
+}
+
+# Force at a world point: adds the torque (p - centre) x f.
+export function world_apply_force_at(w: ptr<World>, id: i32, f: Vec3, p: Vec3) -> void {
+    let b: ptr<Body> = &w.bodies[id]
+    b.force = vec3_add(b.force, f)
+    b.torque = vec3_add(b.torque, vec3_cross(vec3_sub(p, b.pos), f))
+    world_wake(w, id)
+}
+
+export function world_apply_torque(w: ptr<World>, id: i32, t: Vec3) -> void {
+    w.bodies[id].torque = vec3_add(w.bodies[id].torque, t)
+    world_wake(w, id)
+}
+
+# Instantaneous impulse at a world point.
+export function world_apply_impulse_at(w: ptr<World>, id: i32, j: Vec3, p: Vec3) -> void {
+    let b: ptr<Body> = &w.bodies[id]
+    body_refresh_inertia(b)
+    body_apply_impulse(b, j, vec3_sub(p, b.pos))
+    world_wake(w, id)
+}
+
+function world_update_aabb(w: ptr<World>, id: i32, speed_pad: f64) -> void {
+    let b: ptr<Body> = &w.bodies[id]
+    let bb: Aabb = shape_aabb(b.shape, transform(b.pos, b.rot))
+    let m: f64 = w.aabb_margin + speed_pad
+    w.lo[3 * id] = bb.lo.x - m
+    w.lo[3 * id + 1] = bb.lo.y - m
+    w.lo[3 * id + 2] = bb.lo.z - m
+    w.hi[3 * id] = bb.hi.x + m
+    w.hi[3 * id + 1] = bb.hi.y + m
+    w.hi[3 * id + 2] = bb.hi.z + m
+}
+
+# ---------------------------------------------------------------------------
+# Joints
+# ---------------------------------------------------------------------------
+
+function world_push_joint(w: ptr<World>, j: Joint) -> i32 {
+    if w.nj >= w.jcap {
+        return -1
+    }
+    let id: i32 = w.nj
+    w.joints[id] = j
+    w.nj = w.nj + 1
+    w.bodies[j.a].joined = 1
+    w.bodies[j.b].joined = 1
+    if j.collide_connected == 0 {
+        # Keep the no-collide pair keys sorted for binary search.
+        let key: i64 = pair_key(j.a, j.b)
+        let mut i: i32 = w.njk
+        while i > 0 and w.jkeys[i - 1] > key {
+            w.jkeys[i] = w.jkeys[i - 1]
+            i = i - 1
+        }
+        w.jkeys[i] = key
+        w.njk = w.njk + 1
+    }
+    return id
+}
+
+function local_point(w: ptr<World>, id: i32, p: Vec3) -> Vec3 {
+    return quat_inv_rotate(w.bodies[id].rot, vec3_sub(p, w.bodies[id].pos))
+}
+
+function local_dir(w: ptr<World>, id: i32, d: Vec3) -> Vec3 {
+    return quat_inv_rotate(w.bodies[id].rot, d)
+}
+
+# Ball-and-socket at a world point.
+export function world_add_ball_joint(w: ptr<World>, a: i32, b: i32, anchor: Vec3) -> i32 {
+    let mut j: Joint = joint_blank(JOINT_BALL, a, b)
+    j.la = local_point(w, a, anchor)
+    j.lb = local_point(w, b, anchor)
+    return world_push_joint(w, j)
+}
+
+# Hinge at a world point about a world axis. The angle is zero at creation.
+export function world_add_hinge_joint(w: ptr<World>, a: i32, b: i32, anchor: Vec3, axis: Vec3) -> i32 {
+    let mut j: Joint = joint_blank(JOINT_HINGE, a, b)
+    let u: Vec3 = vec3_normalize(axis)
+    let r: Vec3 = vec3_perp(u)
+    j.la = local_point(w, a, anchor)
+    j.lb = local_point(w, b, anchor)
+    j.axis_a = local_dir(w, a, u)
+    j.axis_b = local_dir(w, b, u)
+    j.ref_a = local_dir(w, a, r)
+    j.ref_b = local_dir(w, b, r)
+    j.perp_a = j.ref_a
+    return world_push_joint(w, j)
+}
+
+# Rigid link between two world points, one on each body.
+export function world_add_distance_joint(w: ptr<World>, a: i32, b: i32, anchor_a: Vec3, anchor_b: Vec3) -> i32 {
+    let mut j: Joint = joint_blank(JOINT_DISTANCE, a, b)
+    j.la = local_point(w, a, anchor_a)
+    j.lb = local_point(w, b, anchor_b)
+    j.length = vec3_length(vec3_sub(anchor_b, anchor_a))
+    return world_push_joint(w, j)
+}
+
+# Wheel on a prismatic axis. `chassis` carries the mount point and the slide
+# axis; `hub` is the wheel body, attached at `hub_point`. The hub slides along
+# `slide_axis`, its axle (world vector `axle`) stays parallel to the same
+# axle direction fixed in the chassis, and it spins freely about it. The
+# spring holds the hub at the displacement it has at creation.
+export function world_add_suspension(w: ptr<World>, chassis: i32, hub: i32, mount: Vec3, hub_point: Vec3, slide_axis: Vec3, axle: Vec3, stiffness: f64, damping: f64) -> i32 {
+    let mut j: Joint = joint_blank(JOINT_SUSPENSION, chassis, hub)
+    let s: Vec3 = vec3_normalize(slide_axis)
+    let x: Vec3 = vec3_normalize(axle)
+    j.la = local_point(w, chassis, mount)
+    j.lb = local_point(w, hub, hub_point)
+    j.axis_a = local_dir(w, chassis, s)
+    j.axle_a = local_dir(w, chassis, x)
+    j.axle_b = local_dir(w, hub, x)
+    j.perp_a = vec3_perp(j.axis_a)
+    j.perp_axle = vec3_perp(j.axle_a)
+    j.length = vec3_dot(vec3_sub(hub_point, mount), s)
+    j.spring_k = stiffness
+    j.spring_c = damping
+    return world_push_joint(w, j)
+}
+
+export function world_joint_set_limits(w: ptr<World>, jid: i32, lo: f64, hi: f64) -> void {
+    w.joints[jid].limit_on = 1
+    w.joints[jid].limit_lo = lo
+    w.joints[jid].limit_hi = hi
+}
+
+export function world_joint_clear_limits(w: ptr<World>, jid: i32) -> void {
+    w.joints[jid].limit_on = 0
+}
+
+# Motor target speed (rad/s about the hinge or axle) and the torque it may use.
+export function world_joint_set_motor(w: ptr<World>, jid: i32, speed: f64, max_torque: f64) -> void {
+    w.joints[jid].motor_on = 1
+    w.joints[jid].motor_speed = speed
+    w.joints[jid].motor_max = max_torque
+}
+
+export function world_joint_clear_motor(w: ptr<World>, jid: i32) -> void {
+    w.joints[jid].motor_on = 0
+}
+
+export function world_joint_set_spring(w: ptr<World>, jid: i32, stiffness: f64, damping: f64, rest: f64) -> void {
+    w.joints[jid].spring_k = stiffness
+    w.joints[jid].spring_c = damping
+    w.joints[jid].length = rest
+}
+
+# Hinge angle in radians, in (-pi, pi].
+export function world_joint_angle(w: ptr<World>, jid: i32) -> f64 {
+    return joint_angle(&w.joints[jid], w.bodies)
+}
+
+# Suspension hub displacement along its axis.
+export function world_joint_slide(w: ptr<World>, jid: i32) -> f64 {
+    return joint_slide(&w.joints[jid], w.bodies)
+}
+
+# ---------------------------------------------------------------------------
+# Stepping
+# ---------------------------------------------------------------------------
+
+function find_prev(w: ptr<World>, key: i64) -> i32 {
+    let mut lo: i32 = 0
+    let mut hi: i32 = w.nprev - 1
+    while lo <= hi {
+        let mid: i32 = (lo + hi) / 2
+        let k: i64 = w.prev[mid].key
+        if k == key {
+            return mid
+        }
+        if k < key {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return -1
+}
+
+function joint_pair_blocked(w: ptr<World>, key: i64) -> bool {
+    let mut lo: i32 = 0
+    let mut hi: i32 = w.njk - 1
+    while lo <= hi {
+        let mid: i32 = (lo + hi) / 2
+        let k: i64 = w.jkeys[mid]
+        if k == key {
+            return true
+        }
+        if k < key {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return false
+}
+
+function awake(b: ptr<Body>) -> bool {
+    return b.kind == BODY_DYNAMIC and b.sleeping == 0
+}
+
+function integrate_velocities(w: ptr<World>, h: f64) -> void {
+    for i in 0 to w.n {
+        let b: ptr<Body> = &w.bodies[i]
+        b.pseudo_v = vec3_zero()
+        b.pseudo_w = vec3_zero()
+        if b.kind == BODY_DYNAMIC {
+            body_refresh_inertia(b)
+        }
+        if awake(b) {
+            w.active[i] = 1
+            b.prev_v = b.lin_vel
+            b.prev_w = b.ang_vel
+            let acc: Vec3 = vec3_add(vec3_scale(w.gravity, b.gravity_scale), vec3_scale(b.force, b.inv_mass))
+            b.lin_vel = vec3_madd(b.lin_vel, acc, h)
+            b.ang_vel = vec3_add(b.ang_vel, mat3_mul_vec(b.inv_inertia_world, vec3_scale(b.torque, h)))
+            if b.linear_damping > 0.0 {
+                b.lin_vel = vec3_scale(b.lin_vel, 1.0 / (1.0 + h * b.linear_damping))
+            }
+            if b.angular_damping > 0.0 {
+                b.ang_vel = vec3_scale(b.ang_vel, 1.0 / (1.0 + h * b.angular_damping))
+            }
+            b.force = vec3_zero()
+            b.torque = vec3_zero()
+        } else {
+            w.active[i] = 0
+        }
+    }
+}
+
+# Bodies joined to an awake body wake with it.
+function wake_joined(w: ptr<World>) -> void {
+    let mut changed: bool = true
+    while changed {
+        changed = false
+        for k in 0 to w.nj {
+            let ja: i32 = w.joints[k].a
+            let jb: i32 = w.joints[k].b
+            let ba: ptr<Body> = &w.bodies[ja]
+            let bb: ptr<Body> = &w.bodies[jb]
+            if awake(ba) and bb.kind == BODY_DYNAMIC and bb.sleeping != 0 {
+                world_wake(w, jb)
+                changed = true
+            }
+            if awake(bb) and ba.kind == BODY_DYNAMIC and ba.sleeping != 0 {
+                world_wake(w, ja)
+                changed = true
+            }
+        }
+    }
+}
+
+function generate_contacts(w: ptr<World>, npairs: i32) -> void {
+    let tmp: ptr<ContactCon> = w.prev
+    w.prev = w.cons
+    w.nprev = w.ncons
+    w.cons = tmp
+    w.ncons = 0
+    for k in 0 to npairs {
+        let key: i64 = w.pairs[k]
+        let ia: i32 = pair_a(key)
+        let ib: i32 = pair_b(key)
+        let ba: ptr<Body> = &w.bodies[ia]
+        let bb: ptr<Body> = &w.bodies[ib]
+        let mut skip: bool = false
+        if ba.group != 0 and ba.group == bb.group {
+            skip = true
+        }
+        if !skip and w.njk > 0 and joint_pair_blocked(w, key) {
+            skip = true
+        }
+        if !skip {
+            let m: Manifold = collide(ba.shape, transform(ba.pos, ba.rot), bb.shape, transform(bb.pos, bb.rot))
+            if m.n > 0 {
+                let fr: f64 = sqrt(ba.friction * bb.friction)
+                let e: f64 = maxf(ba.restitution, bb.restitution)
+                w.cons[w.ncons] = cc_make(ia, ib, key, m, fr, e)
+                let old: i32 = find_prev(w, key)
+                if old >= 0 {
+                    cc_inherit(&w.cons[w.ncons], &w.prev[old])
+                }
+                w.ncons = w.ncons + 1
+                if ba.kind == BODY_DYNAMIC and ba.sleeping != 0 and awake(bb) {
+                    world_wake(w, ia)
+                }
+                if bb.kind == BODY_DYNAMIC and bb.sleeping != 0 and awake(ba) {
+                    world_wake(w, ib)
+                }
+            }
+        }
+    }
+}
+
+function uf_find(p: ptr<i32>, x: i32) -> i32 {
+    let mut r: i32 = x
+    while p[r] != r {
+        p[r] = p[p[r]]
+        r = p[r]
+    }
+    return r
+}
+
+function update_sleeping(w: ptr<World>, h: f64) -> void {
+    if w.sleeping_enabled == 0 {
+        return
+    }
+    for i in 0 to w.n {
+        w.uf[i] = i
+        w.isl_min[i] = 1.0e30
+    }
+    for i in 0 to w.n {
+        let b: ptr<Body> = &w.bodies[i]
+        if awake(b) {
+            let v2: f64 = vec3_length2(b.lin_vel)
+            let w2: f64 = vec3_length2(b.ang_vel)
+            if v2 < w.sleep_lin * w.sleep_lin and w2 < w.sleep_ang * w.sleep_ang {
+                b.sleep_time = b.sleep_time + h
+            } else {
+                b.sleep_time = 0.0
+            }
+        }
+    }
+    for k in 0 to w.ncons {
+        let a: i32 = w.cons[k].a
+        let b: i32 = w.cons[k].b
+        if w.bodies[a].kind == BODY_DYNAMIC and w.bodies[b].kind == BODY_DYNAMIC {
+            let ra: i32 = uf_find(w.uf, a)
+            let rb: i32 = uf_find(w.uf, b)
+            if ra != rb {
+                w.uf[ra] = rb
+            }
+        }
+    }
+    for k in 0 to w.nj {
+        let a: i32 = w.joints[k].a
+        let b: i32 = w.joints[k].b
+        if w.bodies[a].kind == BODY_DYNAMIC and w.bodies[b].kind == BODY_DYNAMIC {
+            let ra: i32 = uf_find(w.uf, a)
+            let rb: i32 = uf_find(w.uf, b)
+            if ra != rb {
+                w.uf[ra] = rb
+            }
+        }
+    }
+    for i in 0 to w.n {
+        if awake(&w.bodies[i]) {
+            let r: i32 = uf_find(w.uf, i)
+            w.isl_min[r] = minf(w.isl_min[r], w.bodies[i].sleep_time)
+        }
+    }
+    for i in 0 to w.n {
+        let b: ptr<Body> = &w.bodies[i]
+        if awake(b) {
+            let r: i32 = uf_find(w.uf, i)
+            if w.isl_min[r] >= w.sleep_after {
+                b.sleeping = 1
+                b.lin_vel = vec3_zero()
+                b.ang_vel = vec3_zero()
+            }
+        }
+    }
+}
+
+# Advance the world by dt seconds. Choose dt of 1/60 or smaller; the solver
+# is tuned for steps in the range 1/240 to 1/60.
+export function world_step(w: ptr<World>, dt: f64) -> void {
+    let h: f64 = dt
+    wake_joined(w)
+    integrate_velocities(w, h)
+    for i in 0 to w.n {
+        if w.active[i] != 0 {
+            let sp: f64 = vec3_length(w.bodies[i].lin_vel) * h
+            world_update_aabb(w, i, sp)
+        }
+    }
+    let npairs: i32 = bp_find_pairs(w.lo, w.hi, w.active, w.order, w.n, w.pairs, w.pair_cap)
+    w.stat_pairs = npairs
+    generate_contacts(w, npairs)
+
+    # Wake bodies that a contact just woke are refreshed in the next step; the
+    # active flags follow the sleeping state now.
+    for i in 0 to w.n {
+        if awake(&w.bodies[i]) {
+            w.active[i] = 1
+        }
+    }
+
+    let mut points: i32 = 0
+    if w.nj > 0 {
+        # Joint rows use the pose half way through the step and require the
+        # average of the old and new velocity to satisfy the constraint
+        # (trapezoidal rule). A velocity-only projection at the old pose
+        # removes the centripetal turn of the velocity every step and makes a
+        # swinging joint lose energy at first order in the step.
+        for i in 0 to w.n {
+            let b: ptr<Body> = &w.bodies[i]
+            if awake(b) {
+                b.save_pos = b.pos
+                b.save_rot = b.rot
+                b.pos = vec3_madd(b.pos, b.lin_vel, 0.5 * h)
+                b.rot = quat_integrate(b.rot, b.ang_vel, 0.5 * h)
+                body_refresh_inertia(b)
+            }
+        }
+        for k in 0 to w.nj {
+            joint_prepare(&w.joints[k], w.bodies, h)
+            joint_trapezoid_bias(&w.joints[k], w.bodies)
+        }
+        for i in 0 to w.n {
+            let b: ptr<Body> = &w.bodies[i]
+            if awake(b) {
+                b.pos = b.save_pos
+                b.rot = b.save_rot
+                body_refresh_inertia(b)
+            }
+        }
+        for k in 0 to w.nj {
+            joint_warm_start(&w.joints[k], w.bodies)
+        }
+    }
+    for k in 0 to w.ncons {
+        cc_prepare(&w.cons[k], w.bodies, h, w.restitution_threshold, w.slop, w.erp, true)
+        points = points + w.cons[k].n
+    }
+    for k in 0 to w.ncons {
+        cc_warm_start(&w.cons[k], w.bodies)
+    }
+    w.stat_points = points
+    for it in 0 to w.velocity_iters {
+        let reverse: bool = it % 2 == 1
+        for kk in 0 to w.nj {
+            let k: i32 = if reverse { w.nj - 1 - kk } else { kk }
+            joint_solve(&w.joints[k], w.bodies)
+        }
+        for kk in 0 to w.ncons {
+            let k: i32 = if reverse { w.ncons - 1 - kk } else { kk }
+            cc_solve(&w.cons[k], w.bodies, reverse)
+        }
+    }
+    for k in 0 to w.ncons {
+        cc_store(&w.cons[k])
+    }
+
+    for i in 0 to w.n {
+        let b: ptr<Body> = &w.bodies[i]
+        if awake(b) {
+            if b.joined != 0 {
+                # Jointed bodies advance with the mean of the old and new
+                # velocity, the same velocity the joint rows constrained.
+                let vm: Vec3 = vec3_scale(vec3_add(b.prev_v, b.lin_vel), 0.5)
+                let wm: Vec3 = vec3_scale(vec3_add(b.prev_w, b.ang_vel), 0.5)
+                b.pos = vec3_madd(b.pos, vm, h)
+                let l: Vec3 = mat3_mul_vec(body_inertia_world(b, b.rot), wm)
+                let w_new: Vec3 = b.ang_vel
+                body_integrate_rotation(b, l, h)
+                b.ang_vel = w_new
+            } else {
+                b.pos = vec3_madd(b.pos, b.lin_vel, h)
+                let l: Vec3 = mat3_mul_vec(body_inertia_world(b, b.rot), b.ang_vel)
+                body_integrate_rotation(b, l, h)
+            }
+        }
+    }
+
+    # Joint errors are measured again at the new positions, so the correction
+    # removes the error this step created. Stale rows would push the bodies
+    # by an error that is no longer there and feed energy into the swing.
+    if w.nj > 0 {
+        for i in 0 to w.n {
+            if awake(&w.bodies[i]) {
+                body_refresh_inertia(&w.bodies[i])
+            }
+        }
+        for k in 0 to w.nj {
+            joint_prepare(&w.joints[k], w.bodies, h)
+        }
+    }
+    for it in 0 to w.position_iters {
+        for k in 0 to w.nj {
+            joint_solve_position(&w.joints[k], w.bodies, w.joint_erp / h)
+        }
+        for k in 0 to w.ncons {
+            cc_solve_position(&w.cons[k], w.bodies)
+        }
+    }
+    for i in 0 to w.n {
+        let b: ptr<Body> = &w.bodies[i]
+        if awake(b) {
+            if vec3_length2(b.pseudo_v) > 0.0 {
+                b.pos = vec3_madd(b.pos, b.pseudo_v, h)
+            }
+            if vec3_length2(b.pseudo_w) > 0.0 {
+                b.rot = quat_integrate(b.rot, b.pseudo_w, h)
+            }
+        }
+    }
+    update_sleeping(w, h)
+    w.time = w.time + h
+    w.steps = w.steps + 1
+}
+
+# Run `substeps` steps of frame_dt / substeps each.
+export function world_step_frame(w: ptr<World>, frame_dt: f64, substeps: i32) -> void {
+    let h: f64 = frame_dt / (substeps as f64)
+    for i in 0 to substeps {
+        world_step(w, h)
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Queries
+# ---------------------------------------------------------------------------
+
+export struct ContactInfo {
+    a: i32,
+    b: i32,
+    normal: Vec3,
+    pos: Vec3,
+    depth: f64,
+    normal_impulse: f64,
+    friction_impulse: Vec3
+}
+
+# Number of contact points produced by the last step.
+export function world_contact_count(w: ptr<World>) -> i32 {
+    let mut c: i32 = 0
+    for k in 0 to w.ncons {
+        c = c + w.cons[k].n
+    }
+    return c
+}
+
+# The idx-th contact point of the last step (0 <= idx < world_contact_count).
+export function world_contact(w: ptr<World>, idx: i32) -> ContactInfo {
+    let mut left: i32 = idx
+    for k in 0 to w.ncons {
+        if left < w.cons[k].n {
+            let p: CPoint = w.cons[k].pts[left]
+            return ContactInfo {
+                a: w.cons[k].a,
+                b: w.cons[k].b,
+                normal: w.cons[k].normal,
+                pos: p.pos,
+                depth: p.depth,
+                normal_impulse: p.ln,
+                friction_impulse: p.lf
+            }
+        }
+        left = left - w.cons[k].n
+    }
+    return ContactInfo { a: -1, b: -1, normal: vec3_zero(), pos: vec3_zero(), depth: 0.0, normal_impulse: 0.0, friction_impulse: vec3_zero() }
+}
+
+export function world_kinetic_energy(w: ptr<World>) -> f64 {
+    let mut e: f64 = 0.0
+    for i in 0 to w.n {
+        e = e + body_kinetic_energy(&w.bodies[i])
+    }
+    return e
+}
+
+# Potential energy m g . x summed over dynamic bodies, relative to the origin.
+export function world_potential_energy(w: ptr<World>) -> f64 {
+    let mut e: f64 = 0.0
+    for i in 0 to w.n {
+        let b: ptr<Body> = &w.bodies[i]
+        if b.inv_mass > 0.0 {
+            e = e - b.mass * b.gravity_scale * vec3_dot(w.gravity, b.pos)
+        }
+    }
+    return e
+}
+
+export function world_linear_momentum(w: ptr<World>) -> Vec3 {
+    let mut p: Vec3 = vec3_zero()
+    for i in 0 to w.n {
+        let b: ptr<Body> = &w.bodies[i]
+        if b.inv_mass > 0.0 {
+            p = vec3_madd(p, b.lin_vel, b.mass)
+        }
+    }
+    return p
+}
+
+# Total angular momentum about the world origin.
+export function world_angular_momentum(w: ptr<World>) -> Vec3 {
+    let mut l: Vec3 = vec3_zero()
+    for i in 0 to w.n {
+        let b: ptr<Body> = &w.bodies[i]
+        if b.inv_mass > 0.0 {
+            l = vec3_add(l, vec3_cross(b.pos, vec3_scale(b.lin_vel, b.mass)))
+            l = vec3_add(l, mat3_mul_vec(body_inertia_world(b, b.rot), b.ang_vel))
+        }
+    }
+    return l
+}
+
+# 64-bit hash of the dynamic state, for determinism checks.
+export function world_state_hash(w: ptr<World>) -> i64 {
+    let mut hsh: i64 = 1469598103934665603
+    for i in 0 to w.n {
+        let b: ptr<Body> = &w.bodies[i]
+        let vals: array<f64, 13> = [b.pos.x, b.pos.y, b.pos.z, b.rot.w, b.rot.x, b.rot.y, b.rot.z, b.lin_vel.x, b.lin_vel.y, b.lin_vel.z, b.ang_vel.x, b.ang_vel.y, b.ang_vel.z]
+        for k in 0 to 13 {
+            let bits: ptr<i64> = &vals[k] as ptr<i64>
+            hsh = (hsh ^ bits[0]) * 1099511628211
+        }
+    }
+    return hsh
+}
+
+# ---------------------------------------------------------------------------
+# Ray queries
+# ---------------------------------------------------------------------------
+
+export struct WorldRayHit {
+    hit: bool,
+    body: i32,
+    t: f64,
+    point: Vec3,
+    normal: Vec3
+}
+
+# Nearest hit along a ray (origin o, unit direction d), skipping body `ignore`.
+export function world_raycast(w: ptr<World>, o: Vec3, d: Vec3, max_t: f64, ignore: i32) -> WorldRayHit {
+    let mut best: WorldRayHit = WorldRayHit { hit: false, body: -1, t: max_t, point: vec3_zero(), normal: vec3(0.0, 1.0, 0.0) }
+    for i in 0 to w.n {
+        if i != ignore {
+            let b: ptr<Body> = &w.bodies[i]
+            let h: RayHit = ray_shape(o, d, best.t, b.shape, transform(b.pos, b.rot))
+            if h.hit and h.t < best.t {
+                best = WorldRayHit { hit: true, body: i, t: h.t, point: h.point, normal: h.normal }
+            }
+        }
+    }
+    return best
+}
+
+# Velocity of the material point of body `id` currently at world point p.
+export function world_point_velocity(w: ptr<World>, id: i32, p: Vec3) -> Vec3 {
+    let b: ptr<Body> = &w.bodies[id]
+    return vec3_add(b.lin_vel, vec3_cross(b.ang_vel, vec3_sub(p, b.pos)))
+}
+
+export function world_friction(w: ptr<World>, id: i32) -> f64 {
+    return w.bodies[id].friction
+}

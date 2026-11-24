@@ -1,0 +1,2343 @@
+# @module softbody.sbworld
+# Soft-body node and beam solver.
+#
+# State is held in structure-of-arrays form in module statics: one flat f64 array per node
+# quantity and one per beam quantity. One simulation world exists per process. All function
+# names start with sb so that the shared C namespace of a Flow program stays unique.
+#
+# A step has three parallel phases with serial work between them:
+#   phase 1  element forces: every beam and every triangle writes its force vector into its own
+#            slot (spring, damping, plasticity, breakage, aerodynamics, tyre pressure)
+#   phase 2  per node: gather the element forces in a fixed order, add gravity, static world
+#            contact and node-triangle contact
+#   serial   scatter the reaction of node-triangle contacts onto triangle nodes, in node order
+#   phase 3  semi-implicit Euler: v += dt f / m, x += dt v
+# Because every sum is taken in a fixed order that does not depend on the thread partition, the
+# result is bit-identical for any thread count.
+#
+# Hot loops use scalars over flat arrays on purpose. A struct return in Flow costs a profiling call.
+
+import "stdlib/concurrent.flow"
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function sqrt(x: f64) -> f64
+    function exp(x: f64) -> f64
+    function log(x: f64) -> f64
+    function floor(x: f64) -> f64
+    function clock_gettime_nsec_np(clk: i32) -> i64
+}
+
+# ---- constants ---------------------------------------------------------------------------
+
+export const SB_NORMAL: i32 = 0
+export const SB_ANISO: i32 = 1
+export const SB_BOUNDED: i32 = 2
+export const SB_SUPPORT: i32 = 3
+export const SB_BROKEN: i32 = -1
+
+export const SB_FIXED: i32 = 1
+export const SB_LOCKXZ: i32 = 2
+export const SB_COLLIDER: i32 = 4
+
+export const SB_TRI_COLLIDE: i32 = 1
+export const SB_TRI_AERO: i32 = 2
+
+const SB_NC: i32 = 4
+const SB_MAXTH: i32 = 32
+const SB_MAXGRP: i32 = 16
+const SB_MAXPG: i32 = 16
+const SB_MAXBOX: i32 = 64
+const SB_SCR: i32 = 64
+const SB_PI: f64 = 3.141592653589793
+
+# ---- storage -----------------------------------------------------------------------------
+
+let mut sb_nN: i32 = 0
+let mut sb_nB: i32 = 0
+let mut sb_nT: i32 = 0
+let mut sb_capN: i32 = 0
+let mut sb_capB: i32 = 0
+let mut sb_capT: i32 = 0
+let mut sb_ready: bool = false
+let mut sb_group: i32 = 0
+
+# nodes
+let mut sb_px: ptr<f64> = null
+let mut sb_py: ptr<f64> = null
+let mut sb_pz: ptr<f64> = null
+let mut sb_vx: ptr<f64> = null
+let mut sb_vy: ptr<f64> = null
+let mut sb_vz: ptr<f64> = null
+let mut sb_fx: ptr<f64> = null
+let mut sb_fy: ptr<f64> = null
+let mut sb_fz: ptr<f64> = null
+let mut sb_m: ptr<f64> = null
+let mut sb_im: ptr<f64> = null
+let mut sb_rad: ptr<f64> = null
+let mut sb_mu: ptr<f64> = null
+let mut sb_ox: ptr<f64> = null
+let mut sb_oy: ptr<f64> = null
+let mut sb_oz: ptr<f64> = null
+let mut sb_nfw: ptr<f64> = null
+let mut sb_ncw: ptr<f64> = null
+let mut sb_nce: ptr<f64> = null
+let mut sb_ngrp: ptr<i32> = null
+let mut sb_nflag: ptr<i32> = null
+let mut sb_nmat: ptr<i32> = null
+let mut sb_exx: ptr<f64> = null
+let mut sb_exy: ptr<f64> = null
+let mut sb_exz: ptr<f64> = null
+
+# beams
+let mut sb_bn1: ptr<i32> = null
+let mut sb_bn2: ptr<i32> = null
+let mut sb_bkind: ptr<i32> = null
+let mut sb_bk: ptr<f64> = null
+let mut sb_bk2: ptr<f64> = null
+let mut sb_bc: ptr<f64> = null
+let mut sb_bl0: ptr<f64> = null
+let mut sb_bl00: ptr<f64> = null
+let mut sb_byt: ptr<f64> = null
+let mut sb_byc: ptr<f64> = null
+let mut sb_bhard: ptr<f64> = null
+let mut sb_bminf: ptr<f64> = null
+let mut sb_bbrk: ptr<f64> = null
+let mut sb_blo: ptr<f64> = null
+let mut sb_bhi: ptr<f64> = null
+let mut sb_bpw: ptr<f64> = null
+let mut sb_bdw: ptr<f64> = null
+let mut sb_bfx: ptr<f64> = null
+let mut sb_bfy: ptr<f64> = null
+let mut sb_bfz: ptr<f64> = null
+let mut sb_bF: ptr<f64> = null
+let mut sb_bfd: ptr<f64> = null
+let mut sb_pvx: ptr<f64> = null
+let mut sb_pvy: ptr<f64> = null
+let mut sb_pvz: ptr<f64> = null
+let mut sb_dfx: ptr<f64> = null
+let mut sb_dfy: ptr<f64> = null
+let mut sb_dfz: ptr<f64> = null
+let mut sb_trackE: bool = false
+
+# triangles
+let mut sb_ta: ptr<i32> = null
+let mut sb_tb: ptr<i32> = null
+let mut sb_tc: ptr<i32> = null
+let mut sb_tflag: ptr<i32> = null
+let mut sb_tgrp: ptr<i32> = null
+let mut sb_tpg: ptr<i32> = null
+let mut sb_tf: ptr<f64> = null
+
+# node to element incidence (compressed rows)
+let mut sb_cbStart: ptr<i32> = null
+let mut sb_cbIdx: ptr<i32> = null
+let mut sb_cbSgn: ptr<f64> = null
+let mut sb_ctStart: ptr<i32> = null
+let mut sb_ctIdx: ptr<i32> = null
+
+# pressure groups
+let mut sb_npg: i32 = 0
+let mut sb_pgGauge0: ptr<f64> = null
+let mut sb_pgAtm: ptr<f64> = null
+let mut sb_pgV0: ptr<f64> = null
+let mut sb_pgV: ptr<f64> = null
+let mut sb_pgP: ptr<f64> = null
+let mut sb_npt: i32 = 0
+let mut sb_ptList: ptr<i32> = null
+
+# static world
+let mut sb_planeOn: bool = false
+let mut sb_pnx: f64 = 0.0
+let mut sb_pny: f64 = 1.0
+let mut sb_pnz: f64 = 0.0
+let mut sb_pd: f64 = 0.0
+let mut sb_hfOn: bool = false
+let mut sb_hfX0: f64 = 0.0
+let mut sb_hfZ0: f64 = 0.0
+let mut sb_hfDx: f64 = 1.0
+let mut sb_hfNx: i32 = 0
+let mut sb_hfNz: i32 = 0
+let mut sb_hf: ptr<f64> = null
+let mut sb_gmu: f64 = 0.8
+let mut sb_nbox: i32 = 0
+let mut sb_box: ptr<f64> = null
+let mut sb_boxMu: ptr<f64> = null
+
+# parameters
+let mut sb_dt: f64 = 0.0005
+let mut sb_time: f64 = 0.0
+let mut sb_gx: f64 = 0.0
+let mut sb_gy: f64 = -9.81
+let mut sb_gz: f64 = 0.0
+let mut sb_kc: f64 = 1.0e6
+let mut sb_rest: f64 = 0.2
+let mut sb_zeta: f64 = 0.7
+let mut sb_skin: f64 = 0.0
+let mut sb_vdamp: f64 = 0.0
+let mut sb_aeroOn: bool = false
+let mut sb_rho: f64 = 1.2
+let mut sb_cn: f64 = 1.0
+let mut sb_cshield: f64 = 0.3
+let mut sb_cf: f64 = 0.005
+let mut sb_wx: f64 = 0.0
+let mut sb_wy: f64 = 0.0
+let mut sb_wz: f64 = 0.0
+let mut sb_gself: ptr<i32> = null
+let mut sb_needHash: bool = false
+let mut sb_stepCount: i64 = 0
+
+# broadphase
+let mut sb_cell: f64 = 0.3
+let mut sb_hsize: i32 = 0
+let mut sb_hmask: i64 = 0
+let mut sb_hStart: ptr<i32> = null
+let mut sb_hCur: ptr<i32> = null
+let mut sb_hLast: ptr<i32> = null
+let mut sb_hItems: ptr<i32> = null
+let mut sb_hCap: i32 = 0
+let mut sb_hOver: bool = false
+
+# contacts
+let mut sb_cnT: ptr<i32> = null
+let mut sb_cnF: ptr<f64> = null
+let mut sb_ncontacts: i32 = 0
+
+# threads
+let mut sb_nth: i32 = 1
+let mut sb_poolOn: bool = false
+let mut sb_sync: ptr<i32> = null
+let mut sb_wk: ptr<i32> = null
+let mut sb_thr: ptr<Thread> = null
+let mut sb_scr: ptr<f64> = null
+
+# registry of allocations
+let mut sb_allocs: ptr<ptr<void>> = null
+let mut sb_nalloc: i32 = 0
+
+# stability report
+let mut sb_critDt: f64 = 0.0
+let mut sb_critDtEst: f64 = 0.0
+let mut sb_wmaxBound: f64 = 0.0
+let mut sb_wmaxEst: f64 = 0.0
+
+# ---- helpers -----------------------------------------------------------------------------
+
+function sbAlloc(bytes: i64) -> ptr<void> {
+    if sb_allocs == null {
+        sb_allocs = calloc(512, 8) as ptr<ptr<void>>
+        sb_nalloc = 0
+    }
+    let p: ptr<void> = calloc(1, bytes + 64)
+    sb_allocs[sb_nalloc] = p
+    sb_nalloc = sb_nalloc + 1
+    return p
+}
+
+function sbAllocF(n: i32) -> ptr<f64> {
+    return sbAlloc((n as i64) * 8) as ptr<f64>
+}
+
+function sbAllocI(n: i32) -> ptr<i32> {
+    return sbAlloc((n as i64) * 4) as ptr<i32>
+}
+
+export function sbNowMs() -> f64 {
+    return (clock_gettime_nsec_np(8) as f64) / 1000000.0
+}
+
+# CPU time of the whole process in ms, summed over all threads.
+export function sbCpuMs() -> f64 {
+    return (clock_gettime_nsec_np(12) as f64) / 1000000.0
+}
+
+function sbAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+function sbMin(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function sbMax(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+# ---- allocation and reset -----------------------------------------------------------------
+
+# Releases every array and the thread pool.
+export function sbShutdown() -> void {
+    sbPoolStop()
+    for i in 0 to sb_nalloc {
+        free(sb_allocs[i])
+    }
+    sb_nalloc = 0
+    sb_ready = false
+    sb_nN = 0
+    sb_nB = 0
+    sb_nT = 0
+}
+
+# Allocates a world with room for the given counts. Any earlier world is released.
+export function sbInit(capN: i32, capB: i32, capT: i32, threads: i32) -> void {
+    if sb_ready {
+        sbShutdown()
+    }
+    sb_capN = capN
+    sb_capB = capB
+    sb_capT = capT
+    sb_nN = 0
+    sb_nB = 0
+    sb_nT = 0
+    sb_group = 0
+    sb_px = sbAllocF(capN)
+    sb_py = sbAllocF(capN)
+    sb_pz = sbAllocF(capN)
+    sb_vx = sbAllocF(capN)
+    sb_vy = sbAllocF(capN)
+    sb_vz = sbAllocF(capN)
+    sb_fx = sbAllocF(capN)
+    sb_fy = sbAllocF(capN)
+    sb_fz = sbAllocF(capN)
+    sb_m = sbAllocF(capN)
+    sb_im = sbAllocF(capN)
+    sb_rad = sbAllocF(capN)
+    sb_mu = sbAllocF(capN)
+    sb_ox = sbAllocF(capN)
+    sb_oy = sbAllocF(capN)
+    sb_oz = sbAllocF(capN)
+    sb_nfw = sbAllocF(capN)
+    sb_ncw = sbAllocF(capN)
+    sb_nce = sbAllocF(capN)
+    sb_ngrp = sbAllocI(capN)
+    sb_nflag = sbAllocI(capN)
+    sb_nmat = sbAllocI(capN)
+    sb_exx = sbAllocF(capN)
+    sb_exy = sbAllocF(capN)
+    sb_exz = sbAllocF(capN)
+
+    sb_bn1 = sbAllocI(capB)
+    sb_bn2 = sbAllocI(capB)
+    sb_bkind = sbAllocI(capB)
+    sb_bk = sbAllocF(capB)
+    sb_bk2 = sbAllocF(capB)
+    sb_bc = sbAllocF(capB)
+    sb_bl0 = sbAllocF(capB)
+    sb_bl00 = sbAllocF(capB)
+    sb_byt = sbAllocF(capB)
+    sb_byc = sbAllocF(capB)
+    sb_bhard = sbAllocF(capB)
+    sb_bminf = sbAllocF(capB)
+    sb_bbrk = sbAllocF(capB)
+    sb_blo = sbAllocF(capB)
+    sb_bhi = sbAllocF(capB)
+    sb_bpw = sbAllocF(capB)
+    sb_bdw = sbAllocF(capB)
+    sb_bfx = sbAllocF(capB)
+    sb_bfy = sbAllocF(capB)
+    sb_bfz = sbAllocF(capB)
+    sb_bF = sbAllocF(capB)
+    sb_bfd = sbAllocF(capB)
+    sb_pvx = sbAllocF(capN)
+    sb_pvy = sbAllocF(capN)
+    sb_pvz = sbAllocF(capN)
+    sb_dfx = sbAllocF(capN)
+    sb_dfy = sbAllocF(capN)
+    sb_dfz = sbAllocF(capN)
+
+    sb_ta = sbAllocI(capT)
+    sb_tb = sbAllocI(capT)
+    sb_tc = sbAllocI(capT)
+    sb_tflag = sbAllocI(capT)
+    sb_tgrp = sbAllocI(capT)
+    sb_tpg = sbAllocI(capT)
+    sb_tf = sbAllocF(capT * 9)
+
+    sb_cbStart = sbAllocI(capN + 2)
+    sb_cbIdx = sbAllocI(capB * 2 + 2)
+    sb_cbSgn = sbAllocF(capB * 2 + 2)
+    sb_ctStart = sbAllocI(capN + 2)
+    sb_ctIdx = sbAllocI(capT * 3 + 2)
+
+    sb_pgGauge0 = sbAllocF(SB_MAXPG)
+    sb_pgAtm = sbAllocF(SB_MAXPG)
+    sb_pgV0 = sbAllocF(SB_MAXPG)
+    sb_pgV = sbAllocF(SB_MAXPG)
+    sb_pgP = sbAllocF(SB_MAXPG)
+    sb_ptList = sbAllocI(capT + 1)
+    sb_npg = 0
+    sb_npt = 0
+
+    sb_box = sbAllocF(SB_MAXBOX * 6)
+    sb_boxMu = sbAllocF(SB_MAXBOX)
+    sb_nbox = 0
+    sb_gself = sbAllocI(SB_MAXGRP)
+
+    sb_cnT = sbAllocI(capN * SB_NC)
+    sb_cnF = sbAllocF(capN * SB_NC * 9)
+    sb_scr = sbAllocF(SB_MAXTH * SB_SCR)
+    sb_sync = sbAllocI(64)
+    sb_wk = sbAllocI(SB_MAXTH * 4)
+    sb_thr = sbAlloc(16 * (SB_MAXTH as i64)) as ptr<Thread>
+
+    sb_hsize = 1024
+    while sb_hsize < capT * 4 {
+        sb_hsize = sb_hsize * 2
+    }
+    sb_hmask = (sb_hsize - 1) as i64
+    sb_hStart = sbAllocI(sb_hsize + 2)
+    sb_hCur = sbAllocI(sb_hsize + 2)
+    sb_hLast = sbAllocI(sb_hsize + 2)
+    sb_hCap = capT * 24 + 64
+    sb_hItems = sbAllocI(sb_hCap)
+
+    sb_time = 0.0
+    sb_planeOn = false
+    sb_hfOn = false
+    sb_aeroOn = false
+    sb_stepCount = 0
+    sb_ready = true
+    sb_nth = threads
+    if sb_nth < 1 {
+        sb_nth = 1
+    }
+    if sb_nth > SB_MAXTH {
+        sb_nth = SB_MAXTH
+    }
+}
+
+# ---- building the model ------------------------------------------------------------------
+
+export function sbSetGroup(g: i32) -> void {
+    sb_group = g
+}
+
+# Adds a node and returns its index. Defaults: radius 0.02 m, friction 0.8, collider.
+export function sbAddNode(x: f64, y: f64, z: f64, mass: f64) -> i32 {
+    let i: i32 = sb_nN
+    if i >= sb_capN {
+        return -1
+    }
+    sb_px[i] = x
+    sb_py[i] = y
+    sb_pz[i] = z
+    sb_ox[i] = x
+    sb_oy[i] = y
+    sb_oz[i] = z
+    sb_m[i] = mass
+    sb_rad[i] = 0.02
+    sb_mu[i] = 0.8
+    sb_ngrp[i] = sb_group
+    sb_nflag[i] = 0
+    sb_nmat[i] = 0
+    sb_nN = i + 1
+    return i
+}
+
+export function sbSetNodeMass(i: i32, m: f64) -> void {
+    sb_m[i] = m
+}
+
+export function sbSetNodeFlag(i: i32, flag: i32) -> void {
+    sb_nflag[i] = flag
+}
+
+export function sbAddNodeFlag(i: i32, flag: i32) -> void {
+    sb_nflag[i] = sb_nflag[i] | flag
+}
+
+export function sbSetNodeRadius(i: i32, r: f64) -> void {
+    sb_rad[i] = r
+}
+
+export function sbSetNodeFriction(i: i32, mu: f64) -> void {
+    sb_mu[i] = mu
+}
+
+export function sbSetNodeMaterial(i: i32, mat: i32) -> void {
+    sb_nmat[i] = mat
+}
+
+# Moves a node without changing any beam rest length.
+export function sbSetNodePosition(i: i32, x: f64, y: f64, z: f64) -> void {
+    sb_px[i] = x
+    sb_py[i] = y
+    sb_pz[i] = z
+    sb_ox[i] = x
+    sb_oy[i] = y
+    sb_oz[i] = z
+}
+
+# A constant external force on a node, added every step (for prescribed loads in tests).
+export function sbSetExternalForce(i: i32, fx: f64, fy: f64, fz: f64) -> void {
+    sb_exx[i] = fx
+    sb_exy[i] = fy
+    sb_exz[i] = fz
+}
+
+export function sbSetNodeVelocity(i: i32, vx: f64, vy: f64, vz: f64) -> void {
+    sb_vx[i] = vx
+    sb_vy[i] = vy
+    sb_vz[i] = vz
+}
+
+# Adds a normal spring-damper beam. The rest length is the current node distance.
+export function sbAddBeam(n1: i32, n2: i32, k: f64, c: f64) -> i32 {
+    let b: i32 = sb_nB
+    if b >= sb_capB {
+        return -1
+    }
+    let dx: f64 = sb_px[n2] - sb_px[n1]
+    let dy: f64 = sb_py[n2] - sb_py[n1]
+    let dz: f64 = sb_pz[n2] - sb_pz[n1]
+    let l: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+    sb_bn1[b] = n1
+    sb_bn2[b] = n2
+    sb_bkind[b] = SB_NORMAL
+    sb_bk[b] = k
+    sb_bk2[b] = k
+    sb_bc[b] = c
+    sb_bl0[b] = l
+    sb_bl00[b] = l
+    sb_byt[b] = 0.0
+    sb_byc[b] = 0.0
+    sb_bhard[b] = 0.0
+    sb_bminf[b] = 0.1
+    sb_bbrk[b] = 0.0
+    sb_blo[b] = l
+    sb_bhi[b] = l
+    sb_nB = b + 1
+    return b
+}
+
+export function sbBeamSetKind(b: i32, kind: i32) -> void {
+    sb_bkind[b] = kind
+}
+
+# Compression stiffness of an anisotropic beam.
+export function sbBeamSetCompressionK(b: i32, k2: f64) -> void {
+    sb_bk2[b] = k2
+}
+
+# Plastic behaviour. yieldT and yieldC are the tension and compression force at which the rest
+# length starts to change. hardening is the ratio of plastic tangent modulus to the elastic
+# stiffness (0 gives a flat yield). minFrac is the lowest rest length as a fraction of the
+# original, which keeps a crushed beam from collapsing to zero length.
+export function sbBeamSetPlastic(b: i32, yieldT: f64, yieldC: f64, hardening: f64, minFrac: f64) -> void {
+    sb_byt[b] = yieldT
+    sb_byc[b] = yieldC
+    sb_bhard[b] = hardening
+    sb_bminf[b] = minFrac
+}
+
+# Spring force magnitude above which the beam breaks. Zero means it never breaks.
+export function sbBeamSetBreak(b: i32, force: f64) -> void {
+    sb_bbrk[b] = force
+}
+
+# Length window of a bounded beam. The spring acts only outside [lo, hi]. Damping acts always.
+export function sbBeamSetBounds(b: i32, lo: f64, hi: f64) -> void {
+    sb_bkind[b] = SB_BOUNDED
+    sb_blo[b] = lo
+    sb_bhi[b] = hi
+}
+
+# A rotational limiter at node mid between nodes a and c. The angle a-mid-c is kept inside
+# [angLo, angHi] radians by a bounded beam from a to c (law of cosines on the two arm lengths).
+export function sbAddAngleLimiter(a: i32, mid: i32, c: i32, angLo: f64, angHi: f64, k: f64, cdamp: f64) -> i32 {
+    let ax: f64 = sb_px[a] - sb_px[mid]
+    let ay: f64 = sb_py[a] - sb_py[mid]
+    let az: f64 = sb_pz[a] - sb_pz[mid]
+    let cx: f64 = sb_px[c] - sb_px[mid]
+    let cy: f64 = sb_py[c] - sb_py[mid]
+    let cz: f64 = sb_pz[c] - sb_pz[mid]
+    let la: f64 = sqrt(ax * ax + ay * ay + az * az)
+    let lc: f64 = sqrt(cx * cx + cy * cy + cz * cz)
+    let lo: f64 = sqrt(la * la + lc * lc - 2.0 * la * lc * sbCos(angLo))
+    let hi: f64 = sqrt(la * la + lc * lc - 2.0 * la * lc * sbCos(angHi))
+    let b: i32 = sbAddBeam(a, c, k, cdamp)
+    sbBeamSetBounds(b, lo, hi)
+    return b
+}
+
+extern {
+    function cos(x: f64) -> f64
+    function sin(x: f64) -> f64
+    function acos(x: f64) -> f64
+    function atan2(y: f64, x: f64) -> f64
+    function pow(x: f64, y: f64) -> f64
+}
+
+function sbCos(x: f64) -> f64 {
+    return cos(x)
+}
+
+export function sbAddTri(a: i32, b: i32, c: i32, flags: i32) -> i32 {
+    let t: i32 = sb_nT
+    if t >= sb_capT {
+        return -1
+    }
+    sb_ta[t] = a
+    sb_tb[t] = b
+    sb_tc[t] = c
+    sb_tflag[t] = flags
+    sb_tgrp[t] = sb_group
+    sb_tpg[t] = -1
+    sb_nT = t + 1
+    return t
+}
+
+# Creates a pressure group. gauge is the gauge pressure (Pa) at the initial volume and patm the
+# ambient pressure. The enclosed volume at finalize time is the reference volume.
+export function sbAddPressureGroup(gauge: f64, patm: f64) -> i32 {
+    let g: i32 = sb_npg
+    sb_pgGauge0[g] = gauge
+    sb_pgAtm[g] = patm
+    sb_npg = g + 1
+    return g
+}
+
+export function sbTriSetPressure(t: i32, pg: i32) -> void {
+    sb_tpg[t] = pg
+}
+
+# ---- world setup -------------------------------------------------------------------------
+
+export function sbSetGravity(gx: f64, gy: f64, gz: f64) -> void {
+    sb_gx = gx
+    sb_gy = gy
+    sb_gz = gz
+}
+
+export function sbSetStep(dt: f64) -> void {
+    sb_dt = dt
+}
+
+export function sbStepSize() -> f64 {
+    return sb_dt
+}
+
+# Contact stiffness (N/m), restitution of the contact damper (0 to 1) and the extra thickness
+# added to every triangle in a node-triangle test.
+export function sbSetContact(kc: f64, restitution: f64, skin: f64) -> void {
+    sb_kc = kc
+    sb_rest = restitution
+    sb_skin = skin
+    sb_zeta = sbZetaFromRestitution(restitution)
+}
+
+# Damping ratio of a Kelvin-Voigt contact that gives restitution e in a single bounce.
+export function sbZetaFromRestitution(e: f64) -> f64 {
+    if e >= 0.9999 {
+        return 0.0
+    }
+    if e <= 0.0001 {
+        return 1.0
+    }
+    let l: f64 = log(e)
+    return (0.0 - l) / sqrt(SB_PI * SB_PI + l * l)
+}
+
+export function sbSetVelocityDamping(perSecond: f64) -> void {
+    sb_vdamp = perSecond
+}
+
+export function sbSetPlane(nx: f64, ny: f64, nz: f64, offset: f64, mu: f64) -> void {
+    let l: f64 = sqrt(nx * nx + ny * ny + nz * nz)
+    sb_pnx = nx / l
+    sb_pny = ny / l
+    sb_pnz = nz / l
+    sb_pd = offset
+    sb_gmu = mu
+    sb_planeOn = true
+}
+
+export function sbClearPlane() -> void {
+    sb_planeOn = false
+}
+
+# Regular height grid. heights has nx * nz values, row-major in z. The grid is copied.
+export function sbSetHeightfield(x0: f64, z0: f64, spacing: f64, nx: i32, nz: i32, heights: ptr<f64>, mu: f64) -> void {
+    sb_hfX0 = x0
+    sb_hfZ0 = z0
+    sb_hfDx = spacing
+    sb_hfNx = nx
+    sb_hfNz = nz
+    sb_hf = sbAllocF(nx * nz)
+    for i in 0 to nx * nz {
+        sb_hf[i] = heights[i]
+    }
+    sb_gmu = mu
+    sb_hfOn = true
+}
+
+export function sbAddBox(x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64, mu: f64) -> i32 {
+    let i: i32 = sb_nbox
+    if i >= SB_MAXBOX {
+        return -1
+    }
+    sb_box[i * 6 + 0] = x0
+    sb_box[i * 6 + 1] = y0
+    sb_box[i * 6 + 2] = z0
+    sb_box[i * 6 + 3] = x1
+    sb_box[i * 6 + 4] = y1
+    sb_box[i * 6 + 5] = z1
+    sb_boxMu[i] = mu
+    sb_nbox = i + 1
+    return i
+}
+
+export function sbSetAero(rho: f64, cn: f64, shield: f64, cf: f64) -> void {
+    sb_rho = rho
+    sb_cn = cn
+    sb_cshield = shield
+    sb_cf = cf
+    sb_aeroOn = true
+}
+
+export function sbAeroEnable(on: bool) -> void {
+    sb_aeroOn = on
+}
+
+export function sbSetWind(wx: f64, wy: f64, wz: f64) -> void {
+    sb_wx = wx
+    sb_wy = wy
+    sb_wz = wz
+}
+
+# Turns node-triangle collision between parts of one group on or off.
+export function sbSetSelfCollision(group: i32, on: bool) -> void {
+    sb_gself[group] = 0
+    if on {
+        sb_gself[group] = 1
+    }
+}
+
+export function sbSetBroadphaseCell(h: f64) -> void {
+    sb_cell = h
+}
+
+# ---- accessors ---------------------------------------------------------------------------
+
+export function sbNodeCount() -> i32 { return sb_nN }
+export function sbBeamCount() -> i32 { return sb_nB }
+export function sbTriCount() -> i32 { return sb_nT }
+export function sbTime() -> f64 { return sb_time }
+export function sbPosX() -> ptr<f64> { return sb_px }
+export function sbPosY() -> ptr<f64> { return sb_py }
+export function sbPosZ() -> ptr<f64> { return sb_pz }
+export function sbVelX() -> ptr<f64> { return sb_vx }
+export function sbVelY() -> ptr<f64> { return sb_vy }
+export function sbVelZ() -> ptr<f64> { return sb_vz }
+export function sbForceX() -> ptr<f64> { return sb_fx }
+export function sbForceY() -> ptr<f64> { return sb_fy }
+export function sbForceZ() -> ptr<f64> { return sb_fz }
+export function sbMassArr() -> ptr<f64> { return sb_m }
+export function sbNodeGroup() -> ptr<i32> { return sb_ngrp }
+export function sbNodeFlags() -> ptr<i32> { return sb_nflag }
+export function sbBeamN1() -> ptr<i32> { return sb_bn1 }
+export function sbBeamN2() -> ptr<i32> { return sb_bn2 }
+export function sbBeamKindArr() -> ptr<i32> { return sb_bkind }
+export function sbBeamRest() -> ptr<f64> { return sb_bl0 }
+export function sbBeamRest0() -> ptr<f64> { return sb_bl00 }
+export function sbBeamK() -> ptr<f64> { return sb_bk }
+export function sbBeamForce() -> ptr<f64> { return sb_bF }
+export function sbTriA() -> ptr<i32> { return sb_ta }
+export function sbTriB() -> ptr<i32> { return sb_tb }
+export function sbTriC() -> ptr<i32> { return sb_tc }
+export function sbTriFlags() -> ptr<i32> { return sb_tflag }
+export function sbContactCount() -> i32 { return sb_ncontacts }
+export function sbThreads() -> i32 { return sb_nth }
+export function sbCritDt() -> f64 { return sb_critDt }
+export function sbCritDtEstimate() -> f64 { return sb_critDtEst }
+export function sbWmaxBound() -> f64 { return sb_wmaxBound }
+export function sbWmaxEstimate() -> f64 { return sb_wmaxEst }
+export function sbPressureOf(g: i32) -> f64 { return sb_pgP[g] }
+export function sbVolumeOf(g: i32) -> f64 { return sb_pgV[g] }
+export function sbSteps() -> i64 { return sb_stepCount }
+
+# Fraction of the original rest length that has been lost (positive) or gained (negative).
+export function sbPlasticStrain(b: i32) -> f64 {
+    if sb_bl00[b] <= 0.0 {
+        return 0.0
+    }
+    return (sb_bl00[b] - sb_bl0[b]) / sb_bl00[b]
+}
+
+export function sbBeamBroken(b: i32) -> bool {
+    return sb_bkind[b] == SB_BROKEN
+}
+
+export function sbBrokenCount() -> i32 {
+    let mut n: i32 = 0
+    for b in 0 to sb_nB {
+        if sb_bkind[b] == SB_BROKEN {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+export function sbBeamLength(b: i32) -> f64 {
+    let i1: i32 = sb_bn1[b]
+    let i2: i32 = sb_bn2[b]
+    let dx: f64 = sb_px[i2] - sb_px[i1]
+    let dy: f64 = sb_py[i2] - sb_py[i1]
+    let dz: f64 = sb_pz[i2] - sb_pz[i1]
+    return sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+# Moves a whole range of nodes (a vehicle) and sets its velocity.
+export function sbTranslateGroup(group: i32, dx: f64, dy: f64, dz: f64) -> void {
+    for i in 0 to sb_nN {
+        if sb_ngrp[i] == group {
+            sb_px[i] = sb_px[i] + dx
+            sb_py[i] = sb_py[i] + dy
+            sb_pz[i] = sb_pz[i] + dz
+            sb_ox[i] = sb_px[i]
+            sb_oy[i] = sb_py[i]
+            sb_oz[i] = sb_pz[i]
+        }
+    }
+}
+
+export function sbSetGroupVelocity(group: i32, vx: f64, vy: f64, vz: f64) -> void {
+    for i in 0 to sb_nN {
+        if sb_ngrp[i] == group {
+            sb_vx[i] = vx
+            sb_vy[i] = vy
+            sb_vz[i] = vz
+        }
+    }
+}
+
+# ---- finalize and stability --------------------------------------------------------------
+
+# Builds the incidence tables, clamps beam damping to what the step can carry, evaluates the
+# reference volumes of pressure groups and the stability bound. Returns the critical step.
+export function sbFinalize() -> f64 {
+    let nN: i32 = sb_nN
+    let nB: i32 = sb_nB
+    let nT: i32 = sb_nT
+    for i in 0 to nN {
+        if sb_m[i] > 0.0 {
+            sb_im[i] = 1.0 / sb_m[i]
+        } else {
+            sb_im[i] = 0.0
+        }
+    }
+    # beam incidence in beam order
+    for i in 0 to nN + 2 {
+        sb_cbStart[i] = 0
+        sb_ctStart[i] = 0
+    }
+    for b in 0 to nB {
+        sb_cbStart[sb_bn1[b] + 1] = sb_cbStart[sb_bn1[b] + 1] + 1
+        sb_cbStart[sb_bn2[b] + 1] = sb_cbStart[sb_bn2[b] + 1] + 1
+    }
+    for i in 0 to nN {
+        sb_cbStart[i + 1] = sb_cbStart[i + 1] + sb_cbStart[i]
+    }
+    let cur: ptr<i32> = sbAllocI(nN + 2)
+    for i in 0 to nN {
+        cur[i] = sb_cbStart[i]
+    }
+    for b in 0 to nB {
+        let a: i32 = sb_bn1[b]
+        let c: i32 = sb_bn2[b]
+        sb_cbIdx[cur[a]] = b
+        sb_cbSgn[cur[a]] = 1.0
+        cur[a] = cur[a] + 1
+        sb_cbIdx[cur[c]] = b
+        sb_cbSgn[cur[c]] = -1.0
+        cur[c] = cur[c] + 1
+    }
+    # triangle incidence
+    for t in 0 to nT {
+        sb_ctStart[sb_ta[t] + 1] = sb_ctStart[sb_ta[t] + 1] + 1
+        sb_ctStart[sb_tb[t] + 1] = sb_ctStart[sb_tb[t] + 1] + 1
+        sb_ctStart[sb_tc[t] + 1] = sb_ctStart[sb_tc[t] + 1] + 1
+    }
+    for i in 0 to nN {
+        sb_ctStart[i + 1] = sb_ctStart[i + 1] + sb_ctStart[i]
+    }
+    for i in 0 to nN {
+        cur[i] = sb_ctStart[i]
+    }
+    for t in 0 to nT {
+        let a: i32 = sb_ta[t]
+        let b: i32 = sb_tb[t]
+        let c: i32 = sb_tc[t]
+        sb_ctIdx[cur[a]] = t * 3
+        cur[a] = cur[a] + 1
+        sb_ctIdx[cur[b]] = t * 3 + 1
+        cur[b] = cur[b] + 1
+        sb_ctIdx[cur[c]] = t * 3 + 2
+        cur[c] = cur[c] + 1
+    }
+    # pressure triangles
+    sb_npt = 0
+    for g in 0 to sb_npg {
+        for t in 0 to nT {
+            if sb_tpg[t] == g {
+                sb_ptList[sb_npt] = t
+                sb_npt = sb_npt + 1
+            }
+        }
+    }
+    sbPressureVolumes()
+    for g in 0 to sb_npg {
+        sb_pgV0[g] = sb_pgV[g]
+        sb_pgP[g] = sb_pgGauge0[g]
+    }
+    # collision needs
+    let mut groups: i32 = 0
+    let mut seen: i32 = 0
+    let mut anyself: bool = false
+    for t in 0 to nT {
+        if (sb_tflag[t] & SB_TRI_COLLIDE) != 0 {
+            let bit: i32 = 1 << (sb_tgrp[t] & 15)
+            if (seen & bit) == 0 {
+                seen = seen | bit
+                groups = groups + 1
+            }
+            if sb_gself[sb_tgrp[t] & 15] != 0 {
+                anyself = true
+            }
+        }
+    }
+    sb_needHash = groups >= 2 or anyself
+    # damping clamp: a damper may not remove more than about 90 percent of the relative
+    # velocity of the two end masses in one step
+    for b in 0 to nB {
+        let m1: f64 = sb_m[sb_bn1[b]]
+        let m2: f64 = sb_m[sb_bn2[b]]
+        let mut meff: f64 = 0.0
+        if m1 > 0.0 and m2 > 0.0 {
+            meff = m1 * m2 / (m1 + m2)
+        }
+        if (sb_nflag[sb_bn1[b]] & SB_FIXED) != 0 {
+            meff = m2
+        }
+        if (sb_nflag[sb_bn2[b]] & SB_FIXED) != 0 {
+            meff = m1
+        }
+        let cmax: f64 = 0.9 * meff / sb_dt
+        if sb_bc[b] > cmax {
+            sb_bc[b] = cmax
+        }
+    }
+    for i in 0 to nN {
+        sb_vx[i] = sb_vx[i]
+    }
+    for q in 0 to nN * SB_NC {
+        sb_cnT[q] = -1
+    }
+    sbStability()
+    return sb_critDt
+}
+
+# Stability of semi-implicit Euler on an undamped spring network needs w_max * dt <= 2. Two
+# estimates of w_max are made. The upper bound is a Gershgorin row-sum bound of M^-1/2 K M^-1/2
+# with the axial stiffness of every beam and the contact stiffness of every collider node. The
+# estimate is a power iteration on the same matrix, which approaches w_max from below.
+export function sbStability() -> void {
+    let nN: i32 = sb_nN
+    let nB: i32 = sb_nB
+    let rows: ptr<f64> = sbAllocF(nN)
+    for b in 0 to nB {
+        let i1: i32 = sb_bn1[b]
+        let i2: i32 = sb_bn2[b]
+        let mut k: f64 = sb_bk[b]
+        if sb_bk2[b] > k and sb_bkind[b] == SB_ANISO {
+            k = sb_bk2[b]
+        }
+        if sb_im[i1] > 0.0 and sb_im[i2] > 0.0 {
+            let c12: f64 = k * sqrt(sb_im[i1] * sb_im[i2])
+            rows[i1] = rows[i1] + k * sb_im[i1] + c12
+            rows[i2] = rows[i2] + k * sb_im[i2] + c12
+        } else {
+            rows[i1] = rows[i1] + 2.0 * k * sb_im[i1]
+            rows[i2] = rows[i2] + 2.0 * k * sb_im[i2]
+        }
+    }
+    let mut wmax2: f64 = 0.0
+    for i in 0 to nN {
+        let mut r: f64 = rows[i]
+        if (sb_nflag[i] & SB_COLLIDER) != 0 {
+            r = r + sb_kc * sb_im[i]
+        }
+        if r > wmax2 {
+            wmax2 = r
+        }
+    }
+    sb_wmaxBound = sqrt(wmax2)
+    # power iteration with the true block stiffness (u u^T per beam)
+    let ex: ptr<f64> = sbAllocF(nN)
+    let ey: ptr<f64> = sbAllocF(nN)
+    let ez: ptr<f64> = sbAllocF(nN)
+    let yx: ptr<f64> = sbAllocF(nN)
+    let yy: ptr<f64> = sbAllocF(nN)
+    let yz: ptr<f64> = sbAllocF(nN)
+    for i in 0 to nN {
+        ex[i] = sin((i as f64) * 12.9898 + 1.0)
+        ey[i] = sin((i as f64) * 78.233 + 2.0)
+        ez[i] = sin((i as f64) * 37.719 + 3.0)
+    }
+    let mut lam: f64 = 0.0
+    for it in 0 to 60 {
+        for i in 0 to nN {
+            yx[i] = 0.0
+            yy[i] = 0.0
+            yz[i] = 0.0
+        }
+        for b in 0 to nB {
+            let i1: i32 = sb_bn1[b]
+            let i2: i32 = sb_bn2[b]
+            let dx: f64 = sb_px[i2] - sb_px[i1]
+            let dy: f64 = sb_py[i2] - sb_py[i1]
+            let dz: f64 = sb_pz[i2] - sb_pz[i1]
+            let l: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+            if l > 1.0e-9 {
+                let ux: f64 = dx / l
+                let uy: f64 = dy / l
+                let uz: f64 = dz / l
+                let mut k: f64 = sb_bk[b]
+                if sb_bk2[b] > k and sb_bkind[b] == SB_ANISO {
+                    k = sb_bk2[b]
+                }
+                let s: f64 = k * ((ex[i2] - ex[i1]) * ux + (ey[i2] - ey[i1]) * uy + (ez[i2] - ez[i1]) * uz)
+                yx[i1] = yx[i1] - s * ux
+                yy[i1] = yy[i1] - s * uy
+                yz[i1] = yz[i1] - s * uz
+                yx[i2] = yx[i2] + s * ux
+                yy[i2] = yy[i2] + s * uy
+                yz[i2] = yz[i2] + s * uz
+            }
+        }
+        let mut nrm: f64 = 0.0
+        for i in 0 to nN {
+            yx[i] = yx[i] * sb_im[i]
+            yy[i] = yy[i] * sb_im[i]
+            yz[i] = yz[i] * sb_im[i]
+            nrm = nrm + yx[i] * yx[i] + yy[i] * yy[i] + yz[i] * yz[i]
+        }
+        nrm = sqrt(nrm)
+        if nrm < 1.0e-30 {
+            nrm = 1.0e-30
+        }
+        # Rayleigh quotient in the M-weighted inner product is approximated by the norm ratio
+        let mut en: f64 = 0.0
+        for i in 0 to nN {
+            en = en + ex[i] * ex[i] + ey[i] * ey[i] + ez[i] * ez[i]
+        }
+        lam = nrm / sqrt(en)
+        for i in 0 to nN {
+            ex[i] = yx[i] / nrm
+            ey[i] = yy[i] / nrm
+            ez[i] = yz[i] / nrm
+        }
+    }
+    let mut lam2: f64 = lam
+    # contact stiffness adds sb_kc / m on collider nodes, not part of the beam matrix
+    let mut kcw: f64 = 0.0
+    for i in 0 to nN {
+        if (sb_nflag[i] & SB_COLLIDER) != 0 {
+            let w: f64 = sb_kc * sb_im[i]
+            if w > kcw {
+                kcw = w
+            }
+        }
+    }
+    if kcw > lam2 {
+        lam2 = kcw
+    }
+    sb_wmaxEst = sqrt(lam2)
+    sb_critDt = 2.0 / sb_wmaxBound
+    sb_critDtEst = 2.0 / sb_wmaxEst
+}
+
+# 0 when dt is inside the guaranteed bound, 1 when it exceeds the bound but not the power
+# iteration estimate, 2 when it exceeds both.
+export function sbCheckStep(dt: f64) -> i32 {
+    if dt <= sb_critDt {
+        return 0
+    }
+    if dt <= sb_critDtEst {
+        return 1
+    }
+    return 2
+}
+
+# ---- pressure ----------------------------------------------------------------------------
+
+# Enclosed volume of each pressure group by the divergence theorem, then the gauge pressure
+# from an isothermal gas: p_abs V = p_abs0 V0.
+function sbPressureVolumes() -> void {
+    for g in 0 to sb_npg {
+        sb_pgV[g] = 0.0
+    }
+    for q in 0 to sb_npt {
+        let t: i32 = sb_ptList[q]
+        let a: i32 = sb_ta[t]
+        let b: i32 = sb_tb[t]
+        let c: i32 = sb_tc[t]
+        let ax: f64 = sb_px[a]
+        let ay: f64 = sb_py[a]
+        let az: f64 = sb_pz[a]
+        let bx: f64 = sb_px[b]
+        let by: f64 = sb_py[b]
+        let bz: f64 = sb_pz[b]
+        let cx: f64 = sb_px[c]
+        let cy: f64 = sb_py[c]
+        let cz: f64 = sb_pz[c]
+        let tr: f64 = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+        let g: i32 = sb_tpg[t]
+        sb_pgV[g] = sb_pgV[g] + tr / 6.0
+    }
+}
+
+function sbPressureUpdate() -> void {
+    if sb_npg > 0 {
+        sbPressureVolumes()
+        for g in 0 to sb_npg {
+            let p0: f64 = sb_pgGauge0[g] + sb_pgAtm[g]
+            let v: f64 = sb_pgV[g]
+            if v > 1.0e-12 {
+                sb_pgP[g] = p0 * sb_pgV0[g] / v - sb_pgAtm[g]
+            } else {
+                sb_pgP[g] = p0 * sb_pgV0[g] / 1.0e-12 - sb_pgAtm[g]
+            }
+        }
+    }
+}
+
+# ---- phase 1: element forces -------------------------------------------------------------
+
+function sbBeamRange(lo: i32, hi: i32) -> void {
+    let px: ptr<f64> = sb_px
+    let py: ptr<f64> = sb_py
+    let pz: ptr<f64> = sb_pz
+    let vx: ptr<f64> = sb_vx
+    let vy: ptr<f64> = sb_vy
+    let vz: ptr<f64> = sb_vz
+    let bn1: ptr<i32> = sb_bn1
+    let bn2: ptr<i32> = sb_bn2
+    let bkind: ptr<i32> = sb_bkind
+    let bk: ptr<f64> = sb_bk
+    let bk2: ptr<f64> = sb_bk2
+    let bc: ptr<f64> = sb_bc
+    let bl0: ptr<f64> = sb_bl0
+    let byt: ptr<f64> = sb_byt
+    let byc: ptr<f64> = sb_byc
+    let bbrk: ptr<f64> = sb_bbrk
+    let bfx: ptr<f64> = sb_bfx
+    let bfy: ptr<f64> = sb_bfy
+    let bfz: ptr<f64> = sb_bfz
+    let dt: f64 = sb_dt
+    for b in lo to hi {
+        let kind: i32 = bkind[b]
+        let mut ox: f64 = 0.0
+        let mut oy: f64 = 0.0
+        let mut oz: f64 = 0.0
+        sb_bfd[b] = 0.0
+        if kind >= 0 {
+            let i1: i32 = bn1[b]
+            let i2: i32 = bn2[b]
+            let dx: f64 = px[i2] - px[i1]
+            let dy: f64 = py[i2] - py[i1]
+            let dz: f64 = pz[i2] - pz[i1]
+            let l: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+            if l > 1.0e-9 {
+                let il: f64 = 1.0 / l
+                let ux: f64 = dx * il
+                let uy: f64 = dy * il
+                let uz: f64 = dz * il
+                let vr: f64 = (vx[i2] - vx[i1]) * ux + (vy[i2] - vy[i1]) * uy + (vz[i2] - vz[i1]) * uz
+                let k: f64 = bk[b]
+                let mut fs: f64 = 0.0
+                if kind == 2 {
+                    if l > sb_bhi[b] {
+                        fs = k * (l - sb_bhi[b])
+                    } elif l < sb_blo[b] {
+                        fs = k * (l - sb_blo[b])
+                    }
+                } elif kind == 3 {
+                    let e3: f64 = l - bl0[b]
+                    if e3 < 0.0 {
+                        fs = k * e3
+                    }
+                } else {
+                    let ext: f64 = l - bl0[b]
+                    let mut kk: f64 = k
+                    if ext < 0.0 and kind == 1 {
+                        kk = bk2[b]
+                    }
+                    fs = kk * ext
+                    let yt: f64 = byt[b]
+                    if yt > 0.0 {
+                        if fs > yt {
+                            let h: f64 = sb_bhard[b]
+                            let dl: f64 = (fs - yt) / (k * (1.0 + h))
+                            bl0[b] = bl0[b] + dl
+                            byt[b] = yt + h * k * dl
+                            let fpost: f64 = k * (l - bl0[b])
+                            sb_bpw[b] = sb_bpw[b] + 0.5 * dl * (fs + fpost)
+                            fs = fpost
+                        } elif fs < 0.0 - byc[b] {
+                            let h: f64 = sb_bhard[b]
+                            let kc2: f64 = kk
+                            let mut dl: f64 = (0.0 - fs - byc[b]) / (kc2 * (1.0 + h))
+                            let lmin: f64 = sb_bminf[b] * sb_bl00[b]
+                            let mut l0n: f64 = bl0[b] - dl
+                            if l0n < lmin {
+                                l0n = lmin
+                                dl = bl0[b] - lmin
+                            }
+                            if dl > 0.0 {
+                                bl0[b] = l0n
+                                byc[b] = byc[b] + h * kc2 * dl
+                                let fpost: f64 = kc2 * (l - bl0[b])
+                                sb_bpw[b] = sb_bpw[b] + 0.5 * dl * (0.0 - fs - fpost)
+                                fs = fpost
+                            }
+                        }
+                    }
+                }
+                let br: f64 = bbrk[b]
+                if br > 0.0 {
+                    if fs > br or fs < 0.0 - br {
+                        bkind[b] = -1
+                        fs = 0.0
+                    }
+                }
+                let cd: f64 = bc[b]
+                let f: f64 = fs + cd * vr
+                sb_bfd[b] = cd * vr
+                sb_bF[b] = fs
+                ox = f * ux
+                oy = f * uy
+                oz = f * uz
+            }
+        }
+        bfx[b] = ox
+        bfy[b] = oy
+        bfz[b] = oz
+    }
+}
+
+function sbTriRange(lo: i32, hi: i32) -> void {
+    let px: ptr<f64> = sb_px
+    let py: ptr<f64> = sb_py
+    let pz: ptr<f64> = sb_pz
+    let vx: ptr<f64> = sb_vx
+    let vy: ptr<f64> = sb_vy
+    let vz: ptr<f64> = sb_vz
+    let tf: ptr<f64> = sb_tf
+    let aero: bool = sb_aeroOn
+    for t in lo to hi {
+        let o: i32 = t * 9
+        let pg: i32 = sb_tpg[t]
+        let fl: i32 = sb_tflag[t]
+        let mut live: bool = false
+        if pg >= 0 {
+            live = true
+        }
+        if aero and (fl & SB_TRI_AERO) != 0 {
+            live = true
+        }
+        if live {
+            let a: i32 = sb_ta[t]
+            let b: i32 = sb_tb[t]
+            let c: i32 = sb_tc[t]
+            let e1x: f64 = px[b] - px[a]
+            let e1y: f64 = py[b] - py[a]
+            let e1z: f64 = pz[b] - pz[a]
+            let e2x: f64 = px[c] - px[a]
+            let e2y: f64 = py[c] - py[a]
+            let e2z: f64 = pz[c] - pz[a]
+            let nx2: f64 = e1y * e2z - e1z * e2y
+            let ny2: f64 = e1z * e2x - e1x * e2z
+            let nz2: f64 = e1x * e2y - e1y * e2x
+            let n2: f64 = sqrt(nx2 * nx2 + ny2 * ny2 + nz2 * nz2)
+            let mut fx: f64 = 0.0
+            let mut fy: f64 = 0.0
+            let mut fz: f64 = 0.0
+            if n2 > 1.0e-12 {
+                let area: f64 = 0.5 * n2
+                let nx: f64 = nx2 / n2
+                let ny: f64 = ny2 / n2
+                let nz: f64 = nz2 / n2
+                if pg >= 0 {
+                    let pr: f64 = sb_pgP[pg] * area
+                    fx = fx + pr * nx
+                    fy = fy + pr * ny
+                    fz = fz + pr * nz
+                }
+                if aero and (fl & SB_TRI_AERO) != 0 {
+                    let ux: f64 = (vx[a] + vx[b] + vx[c]) / 3.0 - sb_wx
+                    let uy: f64 = (vy[a] + vy[b] + vy[c]) / 3.0 - sb_wy
+                    let uz: f64 = (vz[a] + vz[b] + vz[c]) / 3.0 - sb_wz
+                    let un: f64 = ux * nx + uy * ny + uz * nz
+                    let qa: f64 = 0.5 * sb_rho * area
+                    let mut fnn: f64 = 0.0
+                    if un > 0.0 {
+                        fnn = 0.0 - qa * sb_cn * un * un
+                    } else {
+                        fnn = qa * sb_cn * sb_cshield * un * un
+                    }
+                    let tx: f64 = ux - un * nx
+                    let ty: f64 = uy - un * ny
+                    let tz: f64 = uz - un * nz
+                    let ts: f64 = sqrt(tx * tx + ty * ty + tz * tz)
+                    let kf: f64 = 0.0 - qa * sb_cf * ts
+                    fx = fx + fnn * nx + kf * tx
+                    fy = fy + fnn * ny + kf * ty
+                    fz = fz + fnn * nz + kf * tz
+                }
+            }
+            fx = fx / 3.0
+            fy = fy / 3.0
+            fz = fz / 3.0
+            tf[o + 0] = fx
+            tf[o + 1] = fy
+            tf[o + 2] = fz
+            tf[o + 3] = fx
+            tf[o + 4] = fy
+            tf[o + 5] = fz
+            tf[o + 6] = fx
+            tf[o + 7] = fy
+            tf[o + 8] = fz
+        } else {
+            for q in 0 to 9 {
+                tf[o + q] = 0.0
+            }
+        }
+    }
+}
+
+# ---- broadphase --------------------------------------------------------------------------
+
+function sbCellKey(ix: i32, iy: i32, iz: i32) -> i32 {
+    let h: i64 = ((ix as i64) * 73856093) ^ ((iy as i64) * 19349663) ^ ((iz as i64) * 83492791)
+    return (h & sb_hmask) as i32
+}
+
+function sbCellOf(v: f64) -> i32 {
+    return floor(v / sb_cell) as i32
+}
+
+# Rebuilds the uniform spatial hash over the collidable triangles. Each triangle is listed in
+# every cell its bounding box touches (grown by the largest node radius plus the skin).
+function sbHashBuild() -> void {
+    let nT: i32 = sb_nT
+    let hs: i32 = sb_hsize
+    for i in 0 to hs + 1 {
+        sb_hStart[i] = 0
+        sb_hLast[i] = -1
+    }
+    let mut rmax: f64 = 0.0
+    for i in 0 to sb_nN {
+        if sb_rad[i] > rmax {
+            rmax = sb_rad[i]
+        }
+    }
+    let grow: f64 = rmax + sb_skin
+    sb_hOver = false
+    for pass in 0 to 2 {
+        if pass == 1 {
+            let mut acc: i32 = 0
+            for i in 0 to hs {
+                let c: i32 = sb_hStart[i]
+                sb_hStart[i] = acc
+                sb_hCur[i] = acc
+                acc = acc + c
+                sb_hLast[i] = -1
+            }
+            sb_hStart[hs] = acc
+            if acc > sb_hCap {
+                sb_hOver = true
+            }
+        }
+        if not sb_hOver {
+            for t in 0 to nT {
+                if (sb_tflag[t] & SB_TRI_COLLIDE) != 0 {
+                    let a: i32 = sb_ta[t]
+                    let b: i32 = sb_tb[t]
+                    let c: i32 = sb_tc[t]
+                    let x0: f64 = sbMin(sb_px[a], sbMin(sb_px[b], sb_px[c])) - grow
+                    let x1: f64 = sbMax(sb_px[a], sbMax(sb_px[b], sb_px[c])) + grow
+                    let y0: f64 = sbMin(sb_py[a], sbMin(sb_py[b], sb_py[c])) - grow
+                    let y1: f64 = sbMax(sb_py[a], sbMax(sb_py[b], sb_py[c])) + grow
+                    let z0: f64 = sbMin(sb_pz[a], sbMin(sb_pz[b], sb_pz[c])) - grow
+                    let z1: f64 = sbMax(sb_pz[a], sbMax(sb_pz[b], sb_pz[c])) + grow
+                    let ix0: i32 = sbCellOf(x0)
+                    let ix1: i32 = sbCellOf(x1)
+                    let iy0: i32 = sbCellOf(y0)
+                    let iy1: i32 = sbCellOf(y1)
+                    let iz0: i32 = sbCellOf(z0)
+                    let iz1: i32 = sbCellOf(z1)
+                    for ix in ix0 to ix1 + 1 {
+                        for iy in iy0 to iy1 + 1 {
+                            for iz in iz0 to iz1 + 1 {
+                                let key: i32 = sbCellKey(ix, iy, iz)
+                                if sb_hLast[key] != t {
+                                    sb_hLast[key] = t
+                                    if pass == 0 {
+                                        sb_hStart[key] = sb_hStart[key] + 1
+                                    } else {
+                                        sb_hItems[sb_hCur[key]] = t
+                                        sb_hCur[key] = sb_hCur[key] + 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# ---- contact -----------------------------------------------------------------------------
+
+# Writes the contact force on a node against a surface with unit normal n (pointing out of the
+# surface), penetration pen, surface velocity zero. Adds to s[0..2] and the dissipated and
+# stored energy to s[3] and s[4]. Friction cap is mu Fn and the force that stops the sliding in
+# one step.
+function sbStaticForce(i: i32, nx: f64, ny: f64, nz: f64, pen: f64, mu: f64, s: ptr<f64>) -> void {
+    if pen > 0.0 {
+        let m: f64 = sb_m[i]
+        let vxi: f64 = sb_vx[i]
+        let vyi: f64 = sb_vy[i]
+        let vzi: f64 = sb_vz[i]
+        let vn: f64 = vxi * nx + vyi * ny + vzi * nz
+        let cc: f64 = 2.0 * sb_zeta * sqrt(sb_kc * m)
+        let fnt: f64 = sb_kc * pen - cc * vn
+        let mut fn: f64 = fnt
+        if fn < 0.0 {
+            fn = 0.0
+        }
+        let mut fcx: f64 = fnt * nx
+        let mut fcy: f64 = fnt * ny
+        let mut fcz: f64 = fnt * nz
+        let tx: f64 = vxi - vn * nx
+        let ty: f64 = vyi - vn * ny
+        let tz: f64 = vzi - vn * nz
+        let ts: f64 = sqrt(tx * tx + ty * ty + tz * tz)
+        if ts > 1.0e-9 {
+            let mut ff: f64 = mu * fn
+            let stop: f64 = m * ts / sb_dt
+            if stop < ff {
+                ff = stop
+            }
+            let q: f64 = ff / ts
+            fcx = fcx - q * tx
+            fcy = fcy - q * ty
+            fcz = fcz - q * tz
+            s[5] = s[5] - q * tx
+            s[6] = s[6] - q * ty
+            s[7] = s[7] - q * tz
+        }
+        s[5] = s[5] - cc * vn * nx
+        s[6] = s[6] - cc * vn * ny
+        s[7] = s[7] - cc * vn * nz
+        s[0] = s[0] + fcx
+        s[1] = s[1] + fcy
+        s[2] = s[2] + fcz
+        s[4] = s[4] + 0.5 * sb_kc * pen * pen
+    }
+}
+
+# Heightfield: surface point, normal and mu from the grid triangle under the node.
+function sbHeightContact(i: i32, s: ptr<f64>) -> void {
+    let x: f64 = sb_px[i]
+    let z: f64 = sb_pz[i]
+    let gx: f64 = (x - sb_hfX0) / sb_hfDx
+    let gz: f64 = (z - sb_hfZ0) / sb_hfDx
+    let mut ix: i32 = floor(gx) as i32
+    let mut iz: i32 = floor(gz) as i32
+    if ix < 0 {
+        ix = 0
+    }
+    if iz < 0 {
+        iz = 0
+    }
+    if ix > sb_hfNx - 2 {
+        ix = sb_hfNx - 2
+    }
+    if iz > sb_hfNz - 2 {
+        iz = sb_hfNz - 2
+    }
+    let mut fx: f64 = gx - (ix as f64)
+    let mut fz: f64 = gz - (iz as f64)
+    if fx < 0.0 {
+        fx = 0.0
+    }
+    if fz < 0.0 {
+        fz = 0.0
+    }
+    if fx > 1.0 {
+        fx = 1.0
+    }
+    if fz > 1.0 {
+        fz = 1.0
+    }
+    let h00: f64 = sb_hf[iz * sb_hfNx + ix]
+    let h10: f64 = sb_hf[iz * sb_hfNx + ix + 1]
+    let h01: f64 = sb_hf[(iz + 1) * sb_hfNx + ix]
+    let h11: f64 = sb_hf[(iz + 1) * sb_hfNx + ix + 1]
+    let mut h: f64 = 0.0
+    let mut sx: f64 = 0.0
+    let mut sz: f64 = 0.0
+    if fx + fz <= 1.0 {
+        h = h00 + (h10 - h00) * fx + (h01 - h00) * fz
+        sx = (h10 - h00) / sb_hfDx
+        sz = (h01 - h00) / sb_hfDx
+    } else {
+        h = h11 + (h01 - h11) * (1.0 - fx) + (h10 - h11) * (1.0 - fz)
+        sx = (h11 - h01) / sb_hfDx
+        sz = (h11 - h10) / sb_hfDx
+    }
+    let nl: f64 = sqrt(sx * sx + 1.0 + sz * sz)
+    let nx: f64 = (0.0 - sx) / nl
+    let ny: f64 = 1.0 / nl
+    let nz: f64 = (0.0 - sz) / nl
+    let sd: f64 = (sb_py[i] - h) * ny
+    if sb_rad[i] > sd {
+        sbStaticForce(i, nx, ny, nz, sb_rad[i] - sd, sbSqrtMu(sb_mu[i], sb_gmu), s)
+    }
+}
+
+function sbSqrtMu(a: f64, b: f64) -> f64 {
+    return sqrt(a * b)
+}
+
+function sbBoxContact(i: i32, bx: i32, s: ptr<f64>) -> void {
+    let o: i32 = bx * 6
+    let x: f64 = sb_px[i]
+    let y: f64 = sb_py[i]
+    let z: f64 = sb_pz[i]
+    let r: f64 = sb_rad[i]
+    let x0: f64 = sb_box[o]
+    let y0: f64 = sb_box[o + 1]
+    let z0: f64 = sb_box[o + 2]
+    let x1: f64 = sb_box[o + 3]
+    let y1: f64 = sb_box[o + 4]
+    let z1: f64 = sb_box[o + 5]
+    if x < x0 - r or x > x1 + r or y < y0 - r or y > y1 + r or z < z0 - r or z > z1 + r {
+        return
+    }
+    let cx: f64 = sbMax(x0, sbMin(x, x1))
+    let cy: f64 = sbMax(y0, sbMin(y, y1))
+    let cz: f64 = sbMax(z0, sbMin(z, z1))
+    let dx: f64 = x - cx
+    let dy: f64 = y - cy
+    let dz: f64 = z - cz
+    let d2: f64 = dx * dx + dy * dy + dz * dz
+    let mu: f64 = sbSqrtMu(sb_mu[i], sb_boxMu[bx])
+    if d2 > 1.0e-18 {
+        let d: f64 = sqrt(d2)
+        sbStaticForce(i, dx / d, dy / d, dz / d, r - d, mu, s)
+    } else {
+        # centre inside the box: push out through the nearest face
+        let mut best: f64 = x - x0
+        let mut ax: i32 = 0
+        let mut sg: f64 = -1.0
+        let c1: f64 = x1 - x
+        if c1 < best {
+            best = c1
+            ax = 0
+            sg = 1.0
+        }
+        let c2: f64 = y - y0
+        if c2 < best {
+            best = c2
+            ax = 1
+            sg = -1.0
+        }
+        let c3: f64 = y1 - y
+        if c3 < best {
+            best = c3
+            ax = 1
+            sg = 1.0
+        }
+        let c4: f64 = z - z0
+        if c4 < best {
+            best = c4
+            ax = 2
+            sg = -1.0
+        }
+        let c5: f64 = z1 - z
+        if c5 < best {
+            best = c5
+            ax = 2
+            sg = 1.0
+        }
+        let mut nx: f64 = 0.0
+        let mut ny: f64 = 0.0
+        let mut nz: f64 = 0.0
+        if ax == 0 {
+            nx = sg
+        } elif ax == 1 {
+            ny = sg
+        } else {
+            nz = sg
+        }
+        sbStaticForce(i, nx, ny, nz, r + best, mu, s)
+    }
+}
+
+# Closest point of triangle abc to p, after Ericson, Real-Time Collision Detection (2005),
+# section 5.1.5. Writes barycentric weights of a, b, c to s[8], s[9], s[10] and returns the
+# squared distance.
+function sbClosestTri(p0: f64, p1: f64, p2: f64, a: i32, b: i32, c: i32, s: ptr<f64>) -> f64 {
+    let ax: f64 = sb_px[a]
+    let ay: f64 = sb_py[a]
+    let az: f64 = sb_pz[a]
+    let abx: f64 = sb_px[b] - ax
+    let aby: f64 = sb_py[b] - ay
+    let abz: f64 = sb_pz[b] - az
+    let acx: f64 = sb_px[c] - ax
+    let acy: f64 = sb_py[c] - ay
+    let acz: f64 = sb_pz[c] - az
+    let apx: f64 = p0 - ax
+    let apy: f64 = p1 - ay
+    let apz: f64 = p2 - az
+    let d1: f64 = abx * apx + aby * apy + abz * apz
+    let d2: f64 = acx * apx + acy * apy + acz * apz
+    let mut u: f64 = 1.0
+    let mut v: f64 = 0.0
+    let mut w: f64 = 0.0
+    let mut done: bool = false
+    if d1 <= 0.0 and d2 <= 0.0 {
+        done = true
+    }
+    if not done {
+        let bpx: f64 = p0 - sb_px[b]
+        let bpy: f64 = p1 - sb_py[b]
+        let bpz: f64 = p2 - sb_pz[b]
+        let d3: f64 = abx * bpx + aby * bpy + abz * bpz
+        let d4: f64 = acx * bpx + acy * bpy + acz * bpz
+        if d3 >= 0.0 and d4 <= d3 {
+            u = 0.0
+            v = 1.0
+            w = 0.0
+            done = true
+        }
+        if not done {
+            let vc: f64 = d1 * d4 - d3 * d2
+            if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0 {
+                let vv: f64 = d1 / (d1 - d3)
+                u = 1.0 - vv
+                v = vv
+                w = 0.0
+                done = true
+            }
+            if not done {
+                let cpx: f64 = p0 - sb_px[c]
+                let cpy: f64 = p1 - sb_py[c]
+                let cpz: f64 = p2 - sb_pz[c]
+                let d5: f64 = abx * cpx + aby * cpy + abz * cpz
+                let d6: f64 = acx * cpx + acy * cpy + acz * cpz
+                if d6 >= 0.0 and d5 <= d6 {
+                    u = 0.0
+                    v = 0.0
+                    w = 1.0
+                    done = true
+                }
+                if not done {
+                    let vb: f64 = d5 * d2 - d1 * d6
+                    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0 {
+                        let ww: f64 = d2 / (d2 - d6)
+                        u = 1.0 - ww
+                        v = 0.0
+                        w = ww
+                        done = true
+                    }
+                    if not done {
+                        let va: f64 = d3 * d6 - d5 * d4
+                        if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0 {
+                            let ww: f64 = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+                            u = 0.0
+                            v = 1.0 - ww
+                            w = ww
+                            done = true
+                        }
+                        if not done {
+                            let den: f64 = 1.0 / (va + vb + vc)
+                            v = vb * den
+                            w = vc * den
+                            u = 1.0 - v - w
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let qx: f64 = u * ax + v * sb_px[b] + w * sb_px[c]
+    let qy: f64 = u * ay + v * sb_py[b] + w * sb_py[c]
+    let qz: f64 = u * az + v * sb_pz[b] + w * sb_pz[c]
+    s[8] = u
+    s[9] = v
+    s[10] = w
+    s[11] = qx
+    s[12] = qy
+    s[13] = qz
+    let dx: f64 = p0 - qx
+    let dy: f64 = p1 - qy
+    let dz: f64 = p2 - qz
+    return dx * dx + dy * dy + dz * dz
+}
+
+# True when node i is a vertex of the triangle or shares a beam with one of its vertices.
+function sbNearTri(i: i32, a: i32, b: i32, c: i32) -> bool {
+    if i == a or i == b or i == c {
+        return true
+    }
+    for e in sb_cbStart[i] to sb_cbStart[i + 1] {
+        let bm: i32 = sb_cbIdx[e]
+        let mut o: i32 = sb_bn1[bm]
+        if sb_cbSgn[e] > 0.0 {
+            o = sb_bn2[bm]
+        }
+        if o == a or o == b or o == c {
+            return true
+        }
+    }
+    return false
+}
+
+# Node-triangle contact for node i. Fills the per-node contact slots and adds the force on the
+# node to s[0..2].
+function sbNodeTri(i: i32, s: ptr<f64>) -> void {
+    let x: f64 = sb_px[i]
+    let y: f64 = sb_py[i]
+    let z: f64 = sb_pz[i]
+    let r: f64 = sb_rad[i] + sb_skin
+    let key: i32 = sbCellKey(sbCellOf(x), sbCellOf(y), sbCellOf(z))
+    let gi: i32 = sb_ngrp[i]
+    let m: f64 = sb_m[i]
+    let mut nc: i32 = 0
+    for e in sb_hStart[key] to sb_hStart[key + 1] {
+        let t: i32 = sb_hItems[e]
+        let a: i32 = sb_ta[t]
+        let b: i32 = sb_tb[t]
+        let c: i32 = sb_tc[t]
+        let mut ok: bool = true
+        if sb_tgrp[t] == gi {
+            if sb_gself[gi & 15] == 0 {
+                ok = false
+            }
+        }
+        if ok {
+            let d2: f64 = sbClosestTri(x, y, z, a, b, c, s)
+            if d2 < r * r and nc < SB_NC {
+                if not sbNearTri(i, a, b, c) {
+                    let u: f64 = s[8]
+                    let v: f64 = s[9]
+                    let w: f64 = s[10]
+                    var_contact(i, t, u, v, w, d2, r, nc, s)
+                    nc = nc + 1
+                }
+            }
+        }
+    }
+}
+
+# Evaluates one node-triangle contact. The force on the node is written to the contact slot
+# and added to s[0..2]. The reaction on the triangle nodes is applied later by sbScatter.
+function var_contact(i: i32, t: i32, u: f64, v: f64, w: f64, d2: f64, r: f64, slot: i32, s: ptr<f64>) -> void {
+    let a: i32 = sb_ta[t]
+    let b: i32 = sb_tb[t]
+    let c: i32 = sb_tc[t]
+    let qx: f64 = s[11]
+    let qy: f64 = s[12]
+    let qz: f64 = s[13]
+    let dx: f64 = sb_px[i] - qx
+    let dy: f64 = sb_py[i] - qy
+    let dz: f64 = sb_pz[i] - qz
+    let d: f64 = sqrt(d2)
+    let mut nx: f64 = 0.0
+    let mut ny: f64 = 1.0
+    let mut nz: f64 = 0.0
+    if d > 1.0e-7 {
+        nx = dx / d
+        ny = dy / d
+        nz = dz / d
+    } else {
+        let e1x: f64 = sb_px[b] - sb_px[a]
+        let e1y: f64 = sb_py[b] - sb_py[a]
+        let e1z: f64 = sb_pz[b] - sb_pz[a]
+        let e2x: f64 = sb_px[c] - sb_px[a]
+        let e2y: f64 = sb_py[c] - sb_py[a]
+        let e2z: f64 = sb_pz[c] - sb_pz[a]
+        let cx: f64 = e1y * e2z - e1z * e2y
+        let cy: f64 = e1z * e2x - e1x * e2z
+        let cz: f64 = e1x * e2y - e1y * e2x
+        let cl: f64 = sqrt(cx * cx + cy * cy + cz * cz) + 1.0e-30
+        nx = cx / cl
+        ny = cy / cl
+        nz = cz / cl
+    }
+    let pen: f64 = r - d
+    let rvx: f64 = sb_vx[i] - (u * sb_vx[a] + v * sb_vx[b] + w * sb_vx[c])
+    let rvy: f64 = sb_vy[i] - (u * sb_vy[a] + v * sb_vy[b] + w * sb_vy[c])
+    let rvz: f64 = sb_vz[i] - (u * sb_vz[a] + v * sb_vz[b] + w * sb_vz[c])
+    let vn: f64 = rvx * nx + rvy * ny + rvz * nz
+    let mi: f64 = sb_m[i]
+    let mt: f64 = (u * sb_m[a] + v * sb_m[b] + w * sb_m[c])
+    let meff: f64 = mi * mt / (mi + mt)
+    let cc: f64 = 2.0 * sb_zeta * sqrt(sb_kc * meff)
+    let mut fn: f64 = sb_kc * pen - cc * vn
+    if fn < 0.0 {
+        fn = 0.0
+    }
+    let mut fcx: f64 = fn * nx
+    let mut fcy: f64 = fn * ny
+    let mut fcz: f64 = fn * nz
+    let mut dfx: f64 = 0.0 - cc * vn * nx
+    let mut dfy: f64 = 0.0 - cc * vn * ny
+    let mut dfz: f64 = 0.0 - cc * vn * nz
+    let tx: f64 = rvx - vn * nx
+    let ty: f64 = rvy - vn * ny
+    let tz: f64 = rvz - vn * nz
+    let ts: f64 = sqrt(tx * tx + ty * ty + tz * tz)
+    let mu: f64 = sqrt(sb_mu[i] * (u * sb_mu[a] + v * sb_mu[b] + w * sb_mu[c]))
+    if ts > 1.0e-9 {
+        let mut ff: f64 = mu * fn
+        let stop: f64 = meff * ts / sb_dt
+        if stop < ff {
+            ff = stop
+        }
+        let q: f64 = ff / ts
+        fcx = fcx - q * tx
+        fcy = fcy - q * ty
+        fcz = fcz - q * tz
+        dfx = dfx - q * tx
+        dfy = dfy - q * ty
+        dfz = dfz - q * tz
+    }
+    s[4] = s[4] + 0.5 * sb_kc * pen * pen
+    s[0] = s[0] + fcx
+    s[1] = s[1] + fcy
+    s[2] = s[2] + fcz
+    let o: i32 = (i * SB_NC + slot) * 9
+    sb_cnT[i * SB_NC + slot] = t
+    sb_cnF[o + 0] = fcx
+    sb_cnF[o + 1] = fcy
+    sb_cnF[o + 2] = fcz
+    sb_cnF[o + 3] = u
+    sb_cnF[o + 4] = v
+    sb_cnF[o + 5] = w
+    sb_cnF[o + 6] = dfx
+    sb_cnF[o + 7] = dfy
+    sb_cnF[o + 8] = dfz
+}
+
+# ---- phase 2: gather, gravity and contact ------------------------------------------------
+
+function sbNodeRange(lo: i32, hi: i32, tid: i32) -> void {
+    let s: ptr<f64> = &sb_scr[tid * SB_SCR]
+    let bfx: ptr<f64> = sb_bfx
+    let bfy: ptr<f64> = sb_bfy
+    let bfz: ptr<f64> = sb_bfz
+    let tf: ptr<f64> = sb_tf
+    let doTri: bool = sb_needHash and not sb_hOver
+    for i in lo to hi {
+        let m: f64 = sb_m[i]
+        let mut fx: f64 = m * sb_gx + sb_exx[i]
+        let mut fy: f64 = m * sb_gy + sb_exy[i]
+        let mut fz: f64 = m * sb_gz + sb_exz[i]
+        for e in sb_cbStart[i] to sb_cbStart[i + 1] {
+            let b: i32 = sb_cbIdx[e]
+            let sg: f64 = sb_cbSgn[e]
+            fx = fx + sg * bfx[b]
+            fy = fy + sg * bfy[b]
+            fz = fz + sg * bfz[b]
+        }
+        for e in sb_ctStart[i] to sb_ctStart[i + 1] {
+            let o: i32 = sb_ctIdx[e] * 3
+            fx = fx + tf[o]
+            fy = fy + tf[o + 1]
+            fz = fz + tf[o + 2]
+        }
+        if (sb_nflag[i] & SB_COLLIDER) != 0 {
+            for q in 0 to SB_NC {
+                sb_cnT[i * SB_NC + q] = -1
+            }
+            sb_nce[i] = 0.0
+            sb_dfx[i] = 0.0
+            sb_dfy[i] = 0.0
+            sb_dfz[i] = 0.0
+            s[0] = 0.0
+            s[1] = 0.0
+            s[2] = 0.0
+            s[3] = 0.0
+            s[4] = 0.0
+            s[5] = 0.0
+            s[6] = 0.0
+            s[7] = 0.0
+            if sb_planeOn {
+                let sd: f64 = sb_px[i] * sb_pnx + sb_py[i] * sb_pny + sb_pz[i] * sb_pnz - sb_pd
+                if sb_rad[i] > sd {
+                    sbStaticForce(i, sb_pnx, sb_pny, sb_pnz, sb_rad[i] - sd, sbSqrtMu(sb_mu[i], sb_gmu), s)
+                }
+            }
+            if sb_hfOn {
+                sbHeightContact(i, s)
+            }
+            for bx in 0 to sb_nbox {
+                sbBoxContact(i, bx, s)
+            }
+            if doTri {
+                sbNodeTri(i, s)
+            }
+            fx = fx + s[0]
+            fy = fy + s[1]
+            fz = fz + s[2]
+            sb_dfx[i] = s[5]
+            sb_dfy[i] = s[6]
+            sb_dfz[i] = s[7]
+            sb_nce[i] = s[4]
+        }
+        sb_fx[i] = fx
+        sb_fy[i] = fy
+        sb_fz[i] = fz
+    }
+}
+
+# Applies the reaction of node-triangle contacts to the triangle nodes, in node order.
+function sbScatter() -> void {
+    let mut n: i32 = 0
+    for i in 0 to sb_nN {
+        for q in 0 to SB_NC {
+            let t: i32 = sb_cnT[i * SB_NC + q]
+            if t >= 0 {
+                let o: i32 = (i * SB_NC + q) * 9
+                let a: i32 = sb_ta[t]
+                let b: i32 = sb_tb[t]
+                let c: i32 = sb_tc[t]
+                let fx: f64 = sb_cnF[o]
+                let fy: f64 = sb_cnF[o + 1]
+                let fz: f64 = sb_cnF[o + 2]
+                let u: f64 = sb_cnF[o + 3]
+                let v: f64 = sb_cnF[o + 4]
+                let w: f64 = sb_cnF[o + 5]
+                sb_fx[a] = sb_fx[a] - u * fx
+                sb_fy[a] = sb_fy[a] - u * fy
+                sb_fz[a] = sb_fz[a] - u * fz
+                sb_fx[b] = sb_fx[b] - v * fx
+                sb_fy[b] = sb_fy[b] - v * fy
+                sb_fz[b] = sb_fz[b] - v * fz
+                sb_fx[c] = sb_fx[c] - w * fx
+                sb_fy[c] = sb_fy[c] - w * fy
+                sb_fz[c] = sb_fz[c] - w * fz
+                n = n + 1
+            }
+        }
+    }
+    sb_ncontacts = n
+}
+
+# ---- phase 3: integration ----------------------------------------------------------------
+
+function sbIntegrateRange(lo: i32, hi: i32) -> void {
+    let dt: f64 = sb_dt
+    let damp: f64 = 1.0 - sb_vdamp * dt
+    for i in lo to hi {
+        let fl: i32 = sb_nflag[i]
+        if (fl & SB_FIXED) != 0 {
+            sb_vx[i] = 0.0
+            sb_vy[i] = 0.0
+            sb_vz[i] = 0.0
+        } else {
+            let k: f64 = dt * sb_im[i]
+            sb_pvx[i] = sb_vx[i]
+            sb_pvy[i] = sb_vy[i]
+            sb_pvz[i] = sb_vz[i]
+            let mut vx: f64 = (sb_vx[i] + k * sb_fx[i]) * damp
+            let vy: f64 = (sb_vy[i] + k * sb_fy[i]) * damp
+            let mut vz: f64 = (sb_vz[i] + k * sb_fz[i]) * damp
+            if (fl & SB_LOCKXZ) != 0 {
+                vx = 0.0
+                vz = 0.0
+            }
+            sb_vx[i] = vx
+            sb_vy[i] = vy
+            sb_vz[i] = vz
+            sb_px[i] = sb_px[i] + dt * vx
+            sb_py[i] = sb_py[i] + dt * vy
+            sb_pz[i] = sb_pz[i] + dt * vz
+        }
+    }
+}
+
+# ---- thread pool -------------------------------------------------------------------------
+
+# sync slots: 0 generation, 1 done count, 2 phase, 3 quit
+function sbRunPhase(phase: i32, tid: i32, nt: i32) -> void {
+    if phase == 1 {
+        let n: i32 = sb_nB + sb_nT
+        let lo: i32 = (n as i64 * tid as i64 / nt as i64) as i32
+        let hi: i32 = (n as i64 * (tid + 1) as i64 / nt as i64) as i32
+        let nb: i32 = sb_nB
+        if lo < nb {
+            sbBeamRange(lo, sbMinI(hi, nb))
+        }
+        if hi > nb {
+            sbTriRange(sbMaxI(lo, nb) - nb, hi - nb)
+        }
+    } elif phase == 2 {
+        let n: i32 = sb_nN
+        let lo: i32 = (n as i64 * tid as i64 / nt as i64) as i32
+        let hi: i32 = (n as i64 * (tid + 1) as i64 / nt as i64) as i32
+        sbNodeRange(lo, hi, tid)
+    } elif phase == 3 {
+        let n: i32 = sb_nN
+        let lo: i32 = (n as i64 * tid as i64 / nt as i64) as i32
+        let hi: i32 = (n as i64 * (tid + 1) as i64 / nt as i64) as i32
+        sbIntegrateRange(lo, hi)
+    }
+}
+
+function sbMinI(a: i32, b: i32) -> i32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function sbMaxI(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function sbWorker(arg: ptr<i8>) -> void {
+    let id: i32 = (arg as ptr<i32>)[0]
+    let mut last: i32 = 0
+    let mut spins: i32 = 0
+    while true {
+        let g: i32 = flow_atomic_load_i32(&sb_sync[0], 5)
+        if g == last {
+            spins = spins + 1
+            if spins > 2000 {
+                flow_thread_yield()
+                spins = 0
+            }
+        } else {
+            spins = 0
+            last = g
+            if flow_atomic_load_i32(&sb_sync[3], 5) != 0 {
+                return
+            }
+            sbRunPhase(flow_atomic_load_i32(&sb_sync[2], 5), id, sb_nth)
+            let r: i32 = flow_atomic_fetch_add_i32(&sb_sync[1], 1, 5)
+        }
+    }
+}
+
+function sbPoolStart() -> void {
+    if sb_poolOn {
+        return
+    }
+    sb_sync[0] = 0
+    sb_sync[1] = 0
+    sb_sync[2] = 0
+    sb_sync[3] = 0
+    for t in 1 to sb_nth {
+        sb_wk[t * 4] = t
+        sb_thr[t] = thread_spawn(sbWorker as ptr<i8>, &sb_wk[t * 4] as ptr<i8>)
+    }
+    sb_poolOn = true
+}
+
+function sbPoolStop() -> void {
+    if not sb_poolOn {
+        return
+    }
+    flow_atomic_store_i32(&sb_sync[3], 1, 5)
+    let g: i32 = flow_atomic_fetch_add_i32(&sb_sync[0], 1, 5)
+    for t in 1 to sb_nth {
+        let r: i32 = thread_join(&sb_thr[t])
+    }
+    sb_poolOn = false
+}
+
+# Changes the worker thread count. The result of a step does not depend on it.
+export function sbSetThreads(n: i32) -> void {
+    let mut k: i32 = n
+    if k < 1 {
+        k = 1
+    }
+    if k > SB_MAXTH {
+        k = SB_MAXTH
+    }
+    sbPoolStop()
+    sb_nth = k
+}
+
+function sbParallel(phase: i32) -> void {
+    if sb_nth == 1 {
+        sbRunPhase(phase, 0, 1)
+    } else {
+        if not sb_poolOn {
+            sbPoolStart()
+        }
+        flow_atomic_store_i32(&sb_sync[1], 0, 5)
+        flow_atomic_store_i32(&sb_sync[2], phase, 5)
+        let g: i32 = flow_atomic_fetch_add_i32(&sb_sync[0], 1, 5)
+        sbRunPhase(phase, 0, sb_nth)
+        let mut spins: i32 = 0
+        while flow_atomic_load_i32(&sb_sync[1], 5) < sb_nth - 1 {
+            spins = spins + 1
+            if spins > 2000 {
+                flow_thread_yield()
+                spins = 0
+            }
+        }
+    }
+}
+
+# Dissipation of the damper and contact forces over the step, taken as the force times the new
+# velocity times the step, which is the work the integrator really removes.
+function sbEnergyPass() -> void {
+    let dt: f64 = sb_dt
+    for b in 0 to sb_nB {
+        if sb_bkind[b] >= 0 and sb_bfd[b] != 0.0 {
+            let i1: i32 = sb_bn1[b]
+            let i2: i32 = sb_bn2[b]
+            let dx: f64 = sb_px[i2] - sb_px[i1]
+            let dy: f64 = sb_py[i2] - sb_py[i1]
+            let dz: f64 = sb_pz[i2] - sb_pz[i1]
+            let l: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+            if l > 1.0e-9 {
+                let vr: f64 = ((sb_vx[i2] - sb_vx[i1]) * dx + (sb_vy[i2] - sb_vy[i1]) * dy + (sb_vz[i2] - sb_vz[i1]) * dz) / l
+                sb_bdw[b] = sb_bdw[b] + sb_bfd[b] * vr * dt
+            }
+        }
+    }
+    for i in 0 to sb_nN {
+        if (sb_nflag[i] & SB_COLLIDER) != 0 {
+            let mut w: f64 = 0.0 - (sb_dfx[i] * sb_vx[i] + sb_dfy[i] * sb_vy[i] + sb_dfz[i] * sb_vz[i])
+            for q in 0 to SB_NC {
+                let t: i32 = sb_cnT[i * SB_NC + q]
+                if t >= 0 {
+                    let o: i32 = (i * SB_NC + q) * 9
+                    let a: i32 = sb_ta[t]
+                    let b: i32 = sb_tb[t]
+                    let c: i32 = sb_tc[t]
+                    let u: f64 = sb_cnF[o + 3]
+                    let v: f64 = sb_cnF[o + 4]
+                    let ww: f64 = sb_cnF[o + 5]
+                    let rx: f64 = sb_vx[i] - (u * sb_vx[a] + v * sb_vx[b] + ww * sb_vx[c])
+                    let ry: f64 = sb_vy[i] - (u * sb_vy[a] + v * sb_vy[b] + ww * sb_vy[c])
+                    let rz: f64 = sb_vz[i] - (u * sb_vz[a] + v * sb_vz[b] + ww * sb_vz[c])
+                    w = w - (sb_cnF[o + 6] * rx + sb_cnF[o + 7] * ry + sb_cnF[o + 8] * rz)
+                }
+            }
+            sb_ncw[i] = sb_ncw[i] + w * dt
+        }
+    }
+}
+
+# Turns the dissipation tally on or off. It costs a serial pass over beams and contacts.
+export function sbEnergyTracking(on: bool) -> void {
+    sb_trackE = on
+}
+
+# ---- the step ----------------------------------------------------------------------------
+
+export function sbStep() -> void {
+    sbPressureUpdate()
+    if sb_needHash {
+        sbHashBuild()
+    }
+    sbParallel(1)
+    sbParallel(2)
+    if sb_needHash {
+        sbScatter()
+    }
+    sbParallel(3)
+    if sb_trackE {
+        sbEnergyPass()
+    }
+    sb_time = sb_time + sb_dt
+    sb_stepCount = sb_stepCount + 1
+}
+
+# The integrator advances x(t+dt) = x(t) + dt v(t+dt). That reads v as a half step ahead of x.
+# Call this once before the first step when the initial velocity is meant at time zero. It
+# evaluates the forces and moves v back by half a step of acceleration.
+export function sbStartLeapfrog() -> void {
+    sbPressureUpdate()
+    if sb_needHash {
+        sbHashBuild()
+    }
+    sbParallel(1)
+    sbParallel(2)
+    if sb_needHash {
+        sbScatter()
+    }
+    for i in 0 to sb_nN {
+        if (sb_nflag[i] & SB_FIXED) == 0 {
+            let k: f64 = 0.5 * sb_dt * sb_im[i]
+            sb_vx[i] = sb_vx[i] - k * sb_fx[i]
+            sb_vy[i] = sb_vy[i] - k * sb_fy[i]
+            sb_vz[i] = sb_vz[i] - k * sb_fz[i]
+        }
+    }
+    for b in 0 to sb_nB {
+        sb_bdw[b] = 0.0
+    }
+}
+
+export function sbStepN(n: i32) -> void {
+    for i in 0 to n {
+        sbStep()
+    }
+}
+
+# ---- energy ------------------------------------------------------------------------------
+
+export function sbKineticEnergy() -> f64 {
+    let mut e: f64 = 0.0
+    for i in 0 to sb_nN {
+        e = e + 0.5 * sb_m[i] * (sb_vx[i] * sb_vx[i] + sb_vy[i] * sb_vy[i] + sb_vz[i] * sb_vz[i])
+    }
+    return e
+}
+
+# Kinetic energy at an integer time, 1/2 m v(t - dt/2) . v(t + dt/2). For the leapfrog scheme
+# this form, added to the potential energy at the same time, has no bias that grows with
+# (w dt)^2 the way the plain sum does. It needs one step to have been taken.
+export function sbKineticEnergyCentered() -> f64 {
+    let mut e: f64 = 0.0
+    for i in 0 to sb_nN {
+        e = e + 0.5 * sb_m[i] * (sb_pvx[i] * sb_vx[i] + sb_pvy[i] * sb_vy[i] + sb_pvz[i] * sb_vz[i])
+    }
+    return e
+}
+
+# Potential energy in the uniform gravity field, referred to the origin.
+export function sbGravityEnergy() -> f64 {
+    let mut e: f64 = 0.0
+    for i in 0 to sb_nN {
+        e = e - sb_m[i] * (sb_gx * sb_px[i] + sb_gy * sb_py[i] + sb_gz * sb_pz[i])
+    }
+    return e
+}
+
+export function sbElasticEnergy() -> f64 {
+    let mut e: f64 = 0.0
+    for b in 0 to sb_nB {
+        let kind: i32 = sb_bkind[b]
+        if kind >= 0 {
+            let l: f64 = sbBeamLength(b)
+            let mut x: f64 = 0.0
+            if kind == 2 {
+                if l > sb_bhi[b] {
+                    x = l - sb_bhi[b]
+                } elif l < sb_blo[b] {
+                    x = l - sb_blo[b]
+                }
+            } elif kind == 3 {
+                if l < sb_bl0[b] {
+                    x = l - sb_bl0[b]
+                }
+            } else {
+                x = l - sb_bl0[b]
+            }
+            let mut k: f64 = sb_bk[b]
+            if kind == 1 and x < 0.0 {
+                k = sb_bk2[b]
+            }
+            e = e + 0.5 * k * x * x
+        }
+    }
+    return e
+}
+
+export function sbPlasticEnergy() -> f64 {
+    let mut e: f64 = 0.0
+    for b in 0 to sb_nB {
+        e = e + sb_bpw[b]
+    }
+    return e
+}
+
+export function sbBeamDampingEnergy() -> f64 {
+    let mut e: f64 = 0.0
+    for b in 0 to sb_nB {
+        e = e + sb_bdw[b]
+    }
+    return e
+}
+
+# Sum of the stored contact spring energy over the last step.
+export function sbContactElastic() -> f64 {
+    let mut e: f64 = 0.0
+    for i in 0 to sb_nN {
+        e = e + sb_nce[i]
+    }
+    return e
+}
+
+# Accumulated dissipation of contact friction and contact damping since the world was built.
+export function sbContactDissipation() -> f64 {
+    let mut e: f64 = 0.0
+    for i in 0 to sb_nN {
+        e = e + sb_ncw[i]
+    }
+    return e
+}
+
+# Gas energy of the pressure groups, p_abs0 V0 ln(V0 / V) (work done on the gas).
+export function sbGasEnergy() -> f64 {
+    let mut e: f64 = 0.0
+    for g in 0 to sb_npg {
+        let p0: f64 = sb_pgGauge0[g] + sb_pgAtm[g]
+        let v: f64 = sb_pgV[g]
+        if v > 1.0e-12 {
+            e = e + p0 * sb_pgV0[g] * log(sb_pgV0[g] / v) + sb_pgAtm[g] * (v - sb_pgV0[g])
+        }
+    }
+    return e
+}
+
+export function sbTotalMass() -> f64 {
+    let mut m: f64 = 0.0
+    for i in 0 to sb_nN {
+        m = m + sb_m[i]
+    }
+    return m
+}
+
+# Momentum component sum over a node group (-1 for all nodes). axis 0, 1, 2.
+export function sbMomentum(group: i32, axis: i32) -> f64 {
+    let mut p: f64 = 0.0
+    for i in 0 to sb_nN {
+        if group < 0 or sb_ngrp[i] == group {
+            if axis == 0 {
+                p = p + sb_m[i] * sb_vx[i]
+            } elif axis == 1 {
+                p = p + sb_m[i] * sb_vy[i]
+            } else {
+                p = p + sb_m[i] * sb_vz[i]
+            }
+        }
+    }
+    return p
+}

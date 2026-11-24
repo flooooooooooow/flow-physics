@@ -1,0 +1,66 @@
+# Two soft bodies collide and conserve momentum.
+#
+# Two 3 x 3 x 3 lattice blocks of 10 kg each are in different groups, in zero gravity. One moves
+# at 5 m/s toward the other. Contacts are node-triangle with a hashed broadphase. Every contact
+# force is applied to the node and, with opposite sign and barycentric weights, to the three
+# nodes of the triangle, and the beam forces are equal and opposite, so total linear momentum is
+# conserved up to rounding. The test requires that contacts occurred, that the relative drift of
+# total momentum is below 1e-9, and that kinetic energy never exceeds its initial value by more
+# than 0.1 percent.
+
+import softbody.sbworld { sbInit, sbFinalize, sbStep, sbStartLeapfrog, sbSetGravity, sbSetStep, sbSetContact, sbSetGroup, sbSetGroupVelocity, sbMomentum, sbKineticEnergy, sbContactCount, sbCheckStep, sbSetBroadphaseCell }
+import softbody.sbshapes { sbsBlock }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    sbInit(100, 1500, 400, 1)
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetStep(0.0005)
+    sbSetContact(1.0e5, 0.3, 0.0)
+    sbSetBroadphaseCell(0.4)
+    sbSetGroup(0)
+    let a: i32 = sbsBlock(3, 3, 3, 0.2, 0.0, 0.0, 0.0, 10.0, 5.0e4, 2.0e4, 20.0, 0.04)
+    sbSetGroup(1)
+    let b: i32 = sbsBlock(3, 3, 3, 0.2, 0.55, 0.05, 0.03, 10.0, 5.0e4, 2.0e4, 20.0, 0.04)
+    sbFinalize()
+    let chk: i32 = sbCheckStep(0.0005)
+    sbSetGroupVelocity(0, 5.0, 0.0, 0.0)
+    sbStartLeapfrog()
+    let p0: f64 = sbMomentum(-1, 0)
+    let ke0: f64 = sbKineticEnergy()
+    let mut maxc: i32 = 0
+    let mut kemax: f64 = 0.0
+    let mut pdrift: f64 = 0.0
+    for s in 0 to 2400 {
+        sbStep()
+        if sbContactCount() > maxc {
+            maxc = sbContactCount()
+        }
+        if s % 20 == 0 {
+            let ke: f64 = sbKineticEnergy()
+            if ke > kemax {
+                kemax = ke
+            }
+            let d: f64 = (sbMomentum(-1, 0) - p0) / p0
+            if d < 0.0 {
+                if 0.0 - d > pdrift {
+                    pdrift = 0.0 - d
+                }
+            } elif d > pdrift {
+                pdrift = d
+            }
+        }
+    }
+    let pa: f64 = sbMomentum(0, 0)
+    let pb: f64 = sbMomentum(1, 0)
+    printf("momentum: step check %d, max contacts %d, p0 %.4f, final %.4f (A %.4f, B %.4f), drift %.2e, KE0 %.3f J, max KE %.3f J\n", chk, maxc, p0, pa + pb, pa, pb, pdrift, ke0, kemax)
+    if chk == 0 and maxc > 0 and pdrift < 1.0e-9 and kemax < 1.001 * ke0 and pb > 0.5 * p0 * 0.1 {
+        println("PASS soft_momentum")
+        return 0
+    }
+    println("FAIL soft_momentum")
+    return 1
+}

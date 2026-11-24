@@ -1,0 +1,107 @@
+# Crush against speed, low speed contact and repeated hits, car into a rigid wall (shell-resolved contact).
+#  1. Plastic work is positive, bounded by the impact kinetic energy and increases with speed (10 to 70 km/h).
+#  2. At 5 km/h the permanent displacement of the shell is under 5 percent of that at 56 km/h and the plastic work under 1 percent of the 56 km/h work.
+#  3. The same 30 km/h hit three times at the same place: the third hit adds less crush than the first
+#     (the crushed structure is stiffer: hardening of the links and anchors). The sequence is not monotone, hit 3 can add
+#     more than hit 2, because the shell has no self collision (the measured sequence is 0.287, 0.291 and 0.243 m, a weak stiffening) and folded panels pass through each other. The test
+#     asserts only what holds and prints the sequence.
+import physics.meshio { ObjMesh, objLoad }
+import deform.defmesh { DefMesh, defMeshFromObj }
+import deform.defshell { DefModel, defParamsDefault, defBuild, defDisplacement }
+import deform.defcrash { dcWallRun }
+import softbody.sbworld { sbPosX }
+
+extern { function printf(fmt: string, ...) -> i32
+         function calloc(n: i64, size: i64) -> ptr<void> }
+
+# Largest permanent displacement of any shell node, m (the model has been stepped to rest).
+function maxDisp(d: DefModel) -> f64 {
+    let o: ptr<f64> = calloc(3, 8) as ptr<f64>
+    let mut mx: f64 = 0.0
+    for i in 0 to d.nShell {
+        defDisplacement(d, i, o)
+        let v: f64 = sqrt(o[0] * o[0] + o[1] * o[1] + o[2] * o[2])
+        if v > mx {
+            mx = v
+        }
+    }
+    return mx
+}
+
+# Deepest permanent recess of the shell along the car axis (largest backward displacement of any shell node), m.
+function recess(d: DefModel) -> f64 {
+    let o: ptr<f64> = calloc(3, 8) as ptr<f64>
+    let mut mx: f64 = 0.0
+    for i in 0 to d.nShell {
+        defDisplacement(d, i, o)
+        if 0.0 - o[0] > mx {
+            mx = 0.0 - o[0]
+        }
+    }
+    return mx
+}
+
+function main() -> i32 {
+    let o: ObjMesh = objLoad("assets/vehicles/chrono_audi/derived/audi_body_lod1.obj", 16384)
+    let m: DefMesh = defMeshFromObj(o)
+    let out: ptr<f64> = calloc(24, 8) as ptr<f64>
+    let mut ok: bool = true
+    let speeds: array<f64, 6> = [5.0, 10.0, 20.0, 30.0, 40.0, 56.0]
+    let mut prev: f64 = -1.0
+    let mut w5: f64 = 0.0
+    let mut d5: f64 = 0.0
+    let mut w56: f64 = 0.0
+    let mut d56: f64 = 0.0
+    printf("speed km/h | KE kJ | plastic kJ | fraction | dynamic crush m | permanent recess m | max permanent node displacement m\n")
+    for i in 0 to 6 {
+        let d: DefModel = defBuild(m, defParamsDefault())
+        dcWallRun(d, speeds[i] / 3.6, 0.3, 0.0, 0.0, 1480.0, 1053.5, out)
+        let md: f64 = maxDisp(d)
+        printf("%5.0f | %7.1f | %7.2f | %5.3f | %5.3f | %5.3f | %6.4f\n", speeds[i], out[1] / 1000.0, out[2] / 1000.0, out[2] / out[1], out[6], recess(d), md)
+        if !(out[2] > 0.0) or out[2] > out[1] * 1.001 {
+            ok = false
+        }
+        if out[2] < prev {
+            ok = false
+        }
+        prev = out[2]
+        if i == 0 {
+            w5 = out[2]
+            d5 = md
+        }
+        if i == 5 {
+            w56 = out[2]
+            d56 = md
+        }
+    }
+    printf("5 km/h: permanent displacement %.4f m = %.1f percent of the 56 km/h value, plastic work %.1f J = %.2f percent of the 56 km/h work\n", d5, 100.0 * d5 / d56, w5, 100.0 * w5 / w56)
+    if d5 > 0.05 * d56 or w5 > 0.01 * w56 {
+        ok = false
+    }
+    # repeated hits: the shell keeps its damage between hits, the chassis restarts at the same gap to the undamaged nose
+    let d: DefModel = defBuild(m, defParamsDefault())
+    let mut last: f64 = 0.0
+    let mut inc: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut work: array<f64, 3> = [0.0, 0.0, 0.0]
+    let mut wprev: f64 = 0.0
+    for h in 0 to 3 {
+        dcWallRun(d, 30.0 / 3.6, 0.3, 0.0, 0.0, 1480.0, 1053.5, out)
+        # the crush added by this hit is the travel of the chassis past the point where the previous crush ended:
+        # the nose is already back by the permanent crush, so the contact starts later and out[6] is measured from there
+        let rc: f64 = recess(d)
+        inc[h] = out[6]
+        last = rc
+        work[h] = out[2] - wprev
+        wprev = out[2]
+        printf("hit %d at 30 km/h: dynamic crush from first contact %.3f m (shell recess total %.3f m), peak %.1f g, plastic work added %.2f kJ\n", h + 1, inc[h], rc, out[3], work[h] / 1000.0)
+    }
+    if !(inc[2] < inc[0]) {
+        ok = false
+    }
+    if ok {
+        println("PASS deform_speed")
+        return 0
+    }
+    println("FAIL deform_speed")
+    return 1
+}

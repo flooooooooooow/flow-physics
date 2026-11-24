@@ -1,0 +1,76 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value, tk_seed, tk_rand, tk_rand_range }
+import physics.math.scalar { maxf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero }
+import physics.math.quat { Quat, quat, quat_identity, quat_normalize }
+import physics.shapes { Shape, shape_box, shape_sphere, shape_capsule, shape_plane }
+import physics.world { World, world_new, world_step, world_add_body, world_add_static, world_kinetic_energy, world_potential_energy, world_set_material, world_is_sleeping, world_set_ang_vel, world_set_damping }
+
+function rand_quat() -> Quat {
+    return quat_normalize(quat(tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0)))
+}
+
+# A pile of mixed shapes dropped on a floor with restitution 0. Mechanical
+# energy KE + PE may only fall. Position correction lifts a body by a
+# fraction of a millimetre, so the check allows a rise per step of a few
+# parts per million of the initial energy.
+function pile(damped: bool) -> void {
+    tk_seed(5150)
+    let mut w: World = world_new(64, 1)
+    world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    let n: i32 = 30
+    for i in 0 to n {
+        let p: Vec3 = vec3(tk_rand_range(-1.5, 1.5), 1.0 + 0.9 * (i as f64), tk_rand_range(-1.5, 1.5))
+        let kind: i32 = i % 3
+        let mut id: i32 = 0
+        if kind == 0 {
+            id = world_add_body(&w, shape_box(tk_rand_range(0.2, 0.4), tk_rand_range(0.2, 0.4), tk_rand_range(0.2, 0.4)), p, rand_quat(), 50.0)
+        }
+        if kind == 1 {
+            id = world_add_body(&w, shape_sphere(tk_rand_range(0.2, 0.4)), p, quat_identity(), 50.0)
+        }
+        if kind == 2 {
+            id = world_add_body(&w, shape_capsule(tk_rand_range(0.15, 0.25), tk_rand_range(0.2, 0.4)), p, rand_quat(), 50.0)
+        }
+        world_set_material(&w, id, 0.5, 0.0)
+        if damped {
+            world_set_damping(&w, id, 0.8, 1.2)
+        }
+        world_set_ang_vel(&w, id, vec3(tk_rand_range(-2.0, 2.0), tk_rand_range(-2.0, 2.0), tk_rand_range(-2.0, 2.0)))
+    }
+    let dt: f64 = 1.0 / 120.0
+    let e0: f64 = world_kinetic_energy(&w) + world_potential_energy(&w)
+    let mut prev: f64 = e0
+    let mut worst_rise: f64 = 0.0
+    let mut worst_above_start: f64 = 0.0
+    let mut contacts_seen: i32 = 0
+    for i in 0 to 1200 {
+        world_step(&w, dt)
+        let e: f64 = world_kinetic_energy(&w) + world_potential_energy(&w)
+        worst_rise = maxf(worst_rise, e - prev)
+        worst_above_start = maxf(worst_above_start, e - e0)
+        prev = e
+    }
+    tk_value("initial energy", e0)
+    tk_value("final energy", prev)
+    tk_value("largest one-step rise / initial", worst_rise / absf(e0))
+    tk_value("largest excess over initial / initial", worst_above_start / absf(e0))
+    tk_check("energy ends far below where it started", prev < 0.2 * e0)
+    tk_near("never above the starting energy", maxf(worst_above_start, 0.0) / absf(e0), 0.0, 1e-9)
+    tk_near("one-step rise is negligible", worst_rise / absf(e0), 0.0, 5e-5)
+    let mut asleep: i32 = 0
+    for i in 1 to n + 1 {
+        if world_is_sleeping(&w, i) {
+            asleep = asleep + 1
+        }
+    }
+    tk_value("bodies asleep after 10 s", asleep as f64)
+    if damped {
+        tk_check("a damped pile settles and sleeps", asleep == n)
+    }
+}
+
+function main() -> i32 {
+    pile(false)
+    pile(true)
+    return tk_finish()
+}

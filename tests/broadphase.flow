@@ -1,0 +1,74 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_seed, tk_rand, tk_rand_range, tk_value }
+import physics.broadphase { bp_reset_order, bp_find_pairs, pair_a, pair_b, pair_key, sort_keys }
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+}
+
+# Reference: test every pair.
+function brute(lo: ptr<f64>, hi: ptr<f64>, active: ptr<i32>, n: i32, out: ptr<i64>) -> i32 {
+    let mut c: i32 = 0
+    for i in 0 to n {
+        for j in i + 1 to n {
+            if (active[i] != 0 or active[j] != 0)
+                and lo[3 * i] <= hi[3 * j] and lo[3 * j] <= hi[3 * i]
+                and lo[3 * i + 1] <= hi[3 * j + 1] and lo[3 * j + 1] <= hi[3 * i + 1]
+                and lo[3 * i + 2] <= hi[3 * j + 2] and lo[3 * j + 2] <= hi[3 * i + 2] {
+                out[c] = pair_key(i, j)
+                c = c + 1
+            }
+        }
+    }
+    return c
+}
+
+function main() -> i32 {
+    tk_seed(99)
+    let n: i32 = 300
+    let lo: ptr<f64> = malloc((n * 3 * 8) as i64) as ptr<f64>
+    let hi: ptr<f64> = malloc((n * 3 * 8) as i64) as ptr<f64>
+    let active: ptr<i32> = malloc((n * 4) as i64) as ptr<i32>
+    let order: ptr<i32> = malloc((n * 4) as i64) as ptr<i32>
+    let got: ptr<i64> = malloc((n * n * 8) as i64) as ptr<i64>
+    let want: ptr<i64> = malloc((n * n * 8) as i64) as ptr<i64>
+    let cx: ptr<f64> = malloc((n * 3 * 8) as i64) as ptr<f64>
+    for i in 0 to n {
+        for k in 0 to 3 {
+            cx[3 * i + k] = tk_rand_range(0.0, 20.0)
+        }
+        active[i] = if tk_rand() < 0.7 { 1 } else { 0 }
+    }
+    bp_reset_order(order, n)
+    let mut mismatches: i32 = 0
+    let mut total_pairs: i32 = 0
+    # Several frames with motion, reusing the persistent order.
+    for frame in 0 to 40 {
+        for i in 0 to n {
+            let r: f64 = 0.3 + 0.7 * ((i % 5) as f64) / 4.0
+            for k in 0 to 3 {
+                cx[3 * i + k] = cx[3 * i + k] + tk_rand_range(-0.4, 0.4)
+                lo[3 * i + k] = cx[3 * i + k] - r
+                hi[3 * i + k] = cx[3 * i + k] + r
+            }
+        }
+        let a: i32 = bp_find_pairs(lo, hi, active, order, n, got, n * n)
+        let mut b: i32 = brute(lo, hi, active, n, want)
+        sort_keys(want, b)
+        total_pairs = total_pairs + a
+        if a != b {
+            mismatches = mismatches + 1
+        } else {
+            for i in 0 to a {
+                if got[i] != want[i] {
+                    mismatches = mismatches + 1
+                    break
+                }
+            }
+        }
+    }
+    tk_value("pairs over 40 frames", total_pairs as f64)
+    tk_check("pairs are plentiful but sparse", total_pairs > 200 and total_pairs < 40 * 2000)
+    tk_near("sweep and prune matches brute force", mismatches as f64, 0.0, 0.0)
+    tk_check("key round trip", pair_a(pair_key(9, 4)) == 4 and pair_b(pair_key(9, 4)) == 9)
+    return tk_finish()
+}

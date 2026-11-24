@@ -1,0 +1,51 @@
+# @module physics.math.transform
+# Rigid transform: rotation then translation. apply(t, p) = rot * p + pos.
+
+import physics.math.vec3 { Vec3, vec3_add, vec3_sub, vec3_zero }
+import physics.math.quat { Quat, quat_identity, quat_mul, quat_conj, quat_rotate, quat_inv_rotate, quat_normalize }
+
+export struct Transform {
+    pos: Vec3,
+    rot: Quat
+}
+
+export function transform(pos: Vec3, rot: Quat) -> Transform {
+    return Transform { pos: pos, rot: rot }
+}
+
+export function transform_identity() -> Transform {
+    return Transform { pos: vec3_zero(), rot: quat_identity() }
+}
+
+export function transform_apply(t: Transform, p: Vec3) -> Vec3 {
+    return vec3_add(quat_rotate(t.rot, p), t.pos)
+}
+
+# Rotate a direction; translation does not apply.
+export function transform_apply_dir(t: Transform, d: Vec3) -> Vec3 {
+    return quat_rotate(t.rot, d)
+}
+
+export function transform_inv_apply(t: Transform, p: Vec3) -> Vec3 {
+    return quat_inv_rotate(t.rot, vec3_sub(p, t.pos))
+}
+
+export function transform_inv_apply_dir(t: Transform, d: Vec3) -> Vec3 {
+    return quat_inv_rotate(t.rot, d)
+}
+
+# Composition: apply(compose(a, b), p) == apply(a, apply(b, p)).
+export function transform_compose(a: Transform, b: Transform) -> Transform {
+    return Transform {
+        pos: vec3_add(quat_rotate(a.rot, b.pos), a.pos),
+        rot: quat_normalize(quat_mul(a.rot, b.rot))
+    }
+}
+
+export function transform_inverse(t: Transform) -> Transform {
+    let ri: Quat = quat_conj(t.rot)
+    return Transform {
+        pos: quat_rotate(ri, vec3_sub(vec3_zero(), t.pos)),
+        rot: ri
+    }
+}

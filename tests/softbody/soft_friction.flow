@@ -1,0 +1,79 @@
+# Coulomb friction on a slope.
+#
+# A node slides on a plane inclined at angle a. With friction coefficient mu below tan a the
+# acceleration along the slope is g (sin a - mu cos a) (Meriam and Kraige, Engineering
+# Mechanics: Dynamics, any edition, sliding block on an incline). With mu above tan a the node
+# stays at rest. The pair friction is the geometric mean of node and surface values, so both
+# are set to mu here. The test measures the slope-parallel velocity after 1 s and passes when the
+# sliding case is within 3 percent and the sticking case moves less than 5 mm.
+
+import softbody.sbworld { sbInit, sbAddNode, sbFinalize, sbStep, sbPosX, sbPosY, sbVelX, sbVelY, sbSetNodeFlag, sbSetNodeRadius, sbStartLeapfrog, sbSetGravity, sbSetStep, sbSetPlane, sbSetContact, sbSetNodeFriction, SB_COLLIDER, sbShutdown }
+
+extern {
+    function sin(x: f64) -> f64
+    function cos(x: f64) -> f64
+    function sqrt(x: f64) -> f64
+    function printf(fmt: string, ...) -> i32
+}
+
+# Returns the slope-parallel distance travelled in 1 s and writes the final speed to out.
+function slide(mu: f64, ang: f64, out: ptr<f64>) -> f64 {
+    sbInit(4, 4, 4, 1)
+    sbSetGravity(0.0, -9.81, 0.0)
+    sbSetStep(0.0005)
+    sbSetContact(2.0e5, 0.0, 0.0)
+    # plane normal tilted by ang about z; downhill direction is (cos a, -sin a, 0)
+    let nx: f64 = sin(ang)
+    let ny: f64 = cos(ang)
+    sbSetPlane(nx, ny, 0.0, 0.0, mu)
+    let r: f64 = 0.05
+    let n: i32 = sbAddNode(nx * r, ny * r, 0.0, 1.0)
+    sbSetNodeFlag(n, SB_COLLIDER)
+    sbSetNodeRadius(n, r)
+    sbSetNodeFriction(n, mu)
+    sbFinalize()
+    sbStartLeapfrog()
+    for s in 0 to 2000 {
+        sbStep()
+    }
+    let dx: f64 = sbPosX()[n] - nx * r
+    let dy: f64 = sbPosY()[n] - ny * r
+    let vx: f64 = sbVelX()[n]
+    let vy: f64 = sbVelY()[n]
+    out[0] = sqrt(vx * vx + vy * vy)
+    let d: f64 = sqrt(dx * dx + dy * dy)
+    sbShutdown()
+    return d
+}
+
+function main() -> i32 {
+    let ang: f64 = 0.5235987755982988
+    let out: ptr<f64> = calloc(4, 8) as ptr<f64>
+    let mut ok: bool = true
+    let mus: array<f64, 3> = [0.2, 0.4, 0.5]
+    for q in 0 to 3 {
+        let mu: f64 = mus[q]
+        let d: f64 = slide(mu, ang, out)
+        let a: f64 = 9.81 * (sin(ang) - mu * cos(ang))
+        let err: f64 = (out[0] - a) / a
+        printf("friction: mu %.2f speed after 1 s %.4f, closed form %.4f, error %.2f percent, distance %.4f vs %.4f\n", mu, out[0], a, 100.0 * err, d, 0.5 * a)
+        if err > 0.03 or err < -0.03 {
+            ok = false
+        }
+    }
+    let d2: f64 = slide(0.7, ang, out)
+    printf("friction: mu 0.70 (above tan 30 deg = 0.577) moved %.5f m\n", d2)
+    if d2 > 0.005 {
+        ok = false
+    }
+    if ok {
+        println("PASS soft_friction")
+        return 0
+    }
+    println("FAIL soft_friction")
+    return 1
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}

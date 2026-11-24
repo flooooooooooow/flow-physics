@@ -1,0 +1,122 @@
+# The beams of the shell obey the closed forms of the node-beam solver, at the stiffness, yield force, hardening and damping
+# that the shell uses (the defaults of deform.defshell). Three checks, each with a closed form:
+#  1. damped oscillator of a shell node on a panel beam: x(t) = x0 exp(-z w t) (cos wd t + z w / wd sin wd t) (Meirovitch,
+#     Fundamentals of Vibrations, 2001, section 2.2). The damper is first order accurate at c dt / m = 0.05, so the limit is 3 percent of the initial displacement.
+#  2. plastic tension and compression of a panel beam, 1-D plasticity with linear isotropic hardening (Simo and Hughes,
+#     Computational Inelasticity, 1998, section 2.3): permanent set dl = (e - Fy / k) / (1 + H), force at the peak k (e - dl).
+#  3. the crush floor of a cage beam: the rest length does not go below minFrac of the original.
+import softbody.sbworld { sbInit, sbAddNode, sbAddBeam, sbFinalize, sbStep, sbSetNodeFlag, sbSetNodePosition, sbSetGravity, sbSetStep, sbBeamSetPlastic, sbBeamForce, sbBeamRest, sbPosX, sbStartLeapfrog, sbShutdown, SB_FIXED }
+import deform.defshell { DefParams, defParamsDefault }
+
+extern { function printf(fmt: string, ...) -> i32
+         function calloc(n: i64, size: i64) -> ptr<void> }
+
+function rel(a: f64, b: f64) -> f64 {
+    let d: f64 = a - b
+    if d < 0.0 {
+        return (0.0 - d) / b
+    }
+    return d / b
+}
+
+function drive(k: f64, yt: f64, yc: f64, h: f64, minf: f64, lpeak: f64, lret: f64, out: ptr<f64>) -> void {
+    sbInit(4, 4, 4, 1)
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetStep(0.0002)
+    let a: i32 = sbAddNode(0.0, 0.0, 0.0, 1.0)
+    let b: i32 = sbAddNode(1.0, 0.0, 0.0, 1.0)
+    sbSetNodeFlag(a, SB_FIXED)
+    sbSetNodeFlag(b, SB_FIXED)
+    let br: i32 = sbAddBeam(a, b, k, 0.0)
+    sbBeamSetPlastic(br, yt, yc, h, minf)
+    sbFinalize()
+    let steps: i32 = 4000
+    for s in 1 to 2 * steps + 1 {
+        let mut x: f64 = 1.0 + ((s as f64) / (steps as f64)) * (lpeak - 1.0)
+        if s > steps {
+            x = lpeak + (((s - steps) as f64) / (steps as f64)) * (lret - lpeak)
+        }
+        sbSetNodePosition(b, x, 0.0, 0.0)
+        sbStep()
+        if s == steps {
+            out[0] = sbBeamForce()[br]
+            out[3] = sbBeamRest()[br]
+        }
+    }
+    out[1] = sbBeamRest()[br]
+    sbShutdown()
+}
+
+function main() -> i32 {
+    let p: DefParams = defParamsDefault()
+    let out: ptr<f64> = calloc(8, 8) as ptr<f64>
+    let mut ok: bool = true
+    # 1. oscillator
+    let k: f64 = p.kShell
+    let m: f64 = p.shellMass / 1000.0
+    let z: f64 = p.zetaShell
+    let c: f64 = 2.0 * z * sqrt(k * m)
+    sbInit(4, 4, 4, 1)
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetStep(0.0002)
+    let a: i32 = sbAddNode(0.0, 0.0, 0.0, 1.0)
+    let b: i32 = sbAddNode(1.0, 0.0, 0.0, m)
+    sbSetNodeFlag(a, SB_FIXED)
+    sbAddBeam(a, b, k, c)
+    sbSetNodePosition(b, 1.003, 0.0, 0.0)
+    sbFinalize()
+    sbStartLeapfrog()
+    let w: f64 = sqrt(k / m)
+    let wd: f64 = w * sqrt(1.0 - z * z)
+    let mut worst: f64 = 0.0
+    for s in 1 to 3001 {
+        sbStep()
+        let t: f64 = (s as f64) * 0.0002
+        let xe: f64 = 0.003 * exp(0.0 - z * w * t) * (cos(wd * t) + z * w / wd * sin(wd * t))
+        let e: f64 = (sbPosX()[b] - 1.0 - xe)
+        let ea: f64 = if_abs(e)
+        if ea > worst {
+            worst = ea
+        }
+    }
+    sbShutdown()
+    printf("oscillator (k %.0f N/m, m %.3f kg, zeta %.2f): worst error %.3f percent of the initial displacement\n", k, m, z, 100.0 * worst / 0.003)
+    if worst > 0.03 * 0.003 {
+        ok = false
+    }
+    # 2. plastic tension and compression of a panel beam
+    let h: f64 = p.hardening
+    let em: f64 = 0.03
+    let dl: f64 = (em - p.shellYieldT / k) / (1.0 + h)
+    drive(k, p.shellYieldT, p.shellYieldC, h, p.shellMinFrac, 1.0 + em, 1.0 + dl, out)
+    printf("panel beam tension: peak force %.3f N (closed form %.3f), set %.6f m (closed form %.6f)\n", out[0], k * (em - dl), out[1] - 1.0, dl)
+    if rel(out[0], k * (em - dl)) > 0.005 or rel(out[1] - 1.0, dl) > 0.005 {
+        ok = false
+    }
+    let ec: f64 = 0.04
+    let dc: f64 = (ec - p.shellYieldC / k) / (1.0 + h)
+    drive(k, p.shellYieldT, p.shellYieldC, h, p.shellMinFrac, 1.0 - ec, 1.0 - dc, out)
+    printf("panel beam compression: peak force %.3f N (closed form %.3f), set %.6f m (closed form %.6f)\n", 0.0 - out[0], k * (ec - dc), 1.0 - out[1], dc)
+    if rel(0.0 - out[0], k * (ec - dc)) > 0.005 or rel(1.0 - out[1], dc) > 0.005 {
+        ok = false
+    }
+    # 3. crush floor of a cage beam
+    drive(p.kCage, p.cageYield, p.cageYield, 0.0, p.cageMinFrac, 0.05, 0.5, out)
+    printf("cage beam crushed to 5 percent of its length: rest length %.4f (floor %.2f)\n", out[3], p.cageMinFrac)
+    if out[3] < p.cageMinFrac - 1.0e-9 or out[3] > p.cageMinFrac + 1.0e-9 {
+        ok = false
+    }
+    if ok {
+        println("PASS deform_beams")
+        return 0
+    }
+    println("FAIL deform_beams")
+    return 1
+}
+
+function if_abs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}

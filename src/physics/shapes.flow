@@ -1,0 +1,303 @@
+# @module physics.shapes
+# Collision shapes and their mass properties.
+#
+# A shape lives in the local frame of its body, with the centre of mass at the
+# body origin. Kinds:
+#   sphere       radius
+#   box          half extents along local x, y, z
+#   capsule      segment of half length `half_height` along local y, plus radius
+#   plane        the half space dot(normal, p) <= offset, in local coordinates
+#   heightfield  y = h(x, z) sampled on a regular grid in local x and z
+# Planes and heightfields are for static bodies. They have no mass.
+
+import physics.math.scalar { minf, maxf, absf, clampf }
+import physics.math.vec3 { Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_normalize, vec3_length, vec3_zero, vec3_min, vec3_max, vec3_abs }
+import physics.math.mat3 { Mat3, mat3_diag, mat3_zero, mat3_at }
+import physics.math.quat { Quat, quat_to_mat3, quat_rotate }
+import physics.math.transform { Transform, transform_apply }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+export const SHAPE_SPHERE: i32 = 0
+export const SHAPE_BOX: i32 = 1
+export const SHAPE_CAPSULE: i32 = 2
+export const SHAPE_PLANE: i32 = 3
+export const SHAPE_HEIGHTFIELD: i32 = 4
+
+export struct Shape {
+    kind: i32,
+    radius: f64,
+    half: Vec3,
+    half_height: f64,
+    normal: Vec3,
+    offset: f64,
+    hf_data: ptr<f64>,
+    hf_nx: i32,
+    hf_nz: i32,
+    hf_cell: f64,
+    hf_ox: f64,
+    hf_oz: f64,
+    hf_ymin: f64,
+    hf_ymax: f64
+}
+
+export struct MassProps {
+    mass: f64,
+    inertia: Mat3,
+    inv_mass: f64,
+    inv_inertia: Mat3
+}
+
+export struct Aabb {
+    lo: Vec3,
+    hi: Vec3
+}
+
+function shape_blank(kind: i32) -> Shape {
+    return Shape {
+        kind: kind,
+        radius: 0.0,
+        half: vec3_zero(),
+        half_height: 0.0,
+        normal: vec3(0.0, 1.0, 0.0),
+        offset: 0.0,
+        hf_data: null,
+        hf_nx: 0,
+        hf_nz: 0,
+        hf_cell: 1.0,
+        hf_ox: 0.0,
+        hf_oz: 0.0,
+        hf_ymin: 0.0,
+        hf_ymax: 0.0
+    }
+}
+
+export function shape_sphere(radius: f64) -> Shape {
+    return Shape { ..shape_blank(SHAPE_SPHERE), radius: radius }
+}
+
+export function shape_box(hx: f64, hy: f64, hz: f64) -> Shape {
+    return Shape { ..shape_blank(SHAPE_BOX), half: vec3(hx, hy, hz) }
+}
+
+export function shape_capsule(radius: f64, half_height: f64) -> Shape {
+    return Shape { ..shape_blank(SHAPE_CAPSULE), radius: radius, half_height: half_height }
+}
+
+# The half space dot(normal, p) <= offset. `normal` is normalised here.
+export function shape_plane(normal: Vec3, offset: f64) -> Shape {
+    return Shape { ..shape_blank(SHAPE_PLANE), normal: vec3_normalize(normal), offset: offset }
+}
+
+# Grid of nx by nz height samples with spacing `cell`. Sample (ix, iz) sits at
+# local x = ox + ix * cell, z = oz + iz * cell. Heights start at zero. Fill
+# them with hf_set, then call hf_finalize.
+export function shape_heightfield(nx: i32, nz: i32, cell: f64, ox: f64, oz: f64) -> Shape {
+    let data: ptr<f64> = calloc((nx * nz) as i64, 8) as ptr<f64>
+    return Shape {
+        ..shape_blank(SHAPE_HEIGHTFIELD),
+        hf_data: data,
+        hf_nx: nx,
+        hf_nz: nz,
+        hf_cell: cell,
+        hf_ox: ox,
+        hf_oz: oz
+    }
+}
+
+export function hf_set(s: Shape, ix: i32, iz: i32, h: f64) -> void {
+    s.hf_data[iz * s.hf_nx + ix] = h
+}
+
+export function hf_get(s: Shape, ix: i32, iz: i32) -> f64 {
+    return s.hf_data[iz * s.hf_nx + ix]
+}
+
+# Recompute the cached height range. Returns the updated shape.
+export function hf_finalize(s: Shape) -> Shape {
+    let mut lo: f64 = s.hf_data[0]
+    let mut hi: f64 = s.hf_data[0]
+    for i in 0 to s.hf_nx * s.hf_nz {
+        lo = minf(lo, s.hf_data[i])
+        hi = maxf(hi, s.hf_data[i])
+    }
+    return Shape { ..s, hf_ymin: lo, hf_ymax: hi }
+}
+
+# ---------------------------------------------------------------------------
+# Heightfield sampling. Each grid cell is two triangles split along the
+# diagonal from (ix, iz) to (ix + 1, iz + 1).
+# ---------------------------------------------------------------------------
+
+# Cell index containing local coordinate u at grid origin o, clamped so the
+# cell and its +1 neighbour exist.
+export function hf_cell_index(u: f64, o: f64, cell: f64, n: i32) -> i32 {
+    let f: f64 = floor((u - o) / cell)
+    let mut i: i32 = f as i32
+    if i < 0 {
+        i = 0
+    }
+    if i > n - 2 {
+        i = n - 2
+    }
+    return i
+}
+
+# Height of the triangulated surface at local (x, z). Outside the grid the
+# edge cell is extended.
+export function hf_height(s: Shape, x: f64, z: f64) -> f64 {
+    let ix: i32 = hf_cell_index(x, s.hf_ox, s.hf_cell, s.hf_nx)
+    let iz: i32 = hf_cell_index(z, s.hf_oz, s.hf_cell, s.hf_nz)
+    let fx: f64 = (x - (s.hf_ox + (ix as f64) * s.hf_cell)) / s.hf_cell
+    let fz: f64 = (z - (s.hf_oz + (iz as f64) * s.hf_cell)) / s.hf_cell
+    let h00: f64 = hf_get(s, ix, iz)
+    let h10: f64 = hf_get(s, ix + 1, iz)
+    let h01: f64 = hf_get(s, ix, iz + 1)
+    let h11: f64 = hf_get(s, ix + 1, iz + 1)
+    if fx >= fz {
+        return h00 + (h10 - h00) * fx + (h11 - h10) * fz
+    }
+    return h00 + (h11 - h01) * fx + (h01 - h00) * fz
+}
+
+# Unit surface normal at local (x, z), pointing up.
+export function hf_normal(s: Shape, x: f64, z: f64) -> Vec3 {
+    let ix: i32 = hf_cell_index(x, s.hf_ox, s.hf_cell, s.hf_nx)
+    let iz: i32 = hf_cell_index(z, s.hf_oz, s.hf_cell, s.hf_nz)
+    let fx: f64 = (x - (s.hf_ox + (ix as f64) * s.hf_cell)) / s.hf_cell
+    let fz: f64 = (z - (s.hf_oz + (iz as f64) * s.hf_cell)) / s.hf_cell
+    let h00: f64 = hf_get(s, ix, iz)
+    let h10: f64 = hf_get(s, ix + 1, iz)
+    let h01: f64 = hf_get(s, ix, iz + 1)
+    let h11: f64 = hf_get(s, ix + 1, iz + 1)
+    let mut dhdx: f64 = 0.0
+    let mut dhdz: f64 = 0.0
+    if fx >= fz {
+        dhdx = (h10 - h00) / s.hf_cell
+        dhdz = (h11 - h10) / s.hf_cell
+    } else {
+        dhdx = (h11 - h01) / s.hf_cell
+        dhdz = (h01 - h00) / s.hf_cell
+    }
+    return vec3_normalize(vec3(-dhdx, 1.0, -dhdz))
+}
+
+# ---------------------------------------------------------------------------
+# Mass properties
+# ---------------------------------------------------------------------------
+
+function pi_const() -> f64 {
+    return 3.14159265358979323846
+}
+
+export function shape_volume(s: Shape) -> f64 {
+    if s.kind == SHAPE_SPHERE {
+        return 4.0 / 3.0 * pi_const() * s.radius * s.radius * s.radius
+    }
+    if s.kind == SHAPE_BOX {
+        return 8.0 * s.half.x * s.half.y * s.half.z
+    }
+    if s.kind == SHAPE_CAPSULE {
+        let r: f64 = s.radius
+        return pi_const() * r * r * (2.0 * s.half_height) + 4.0 / 3.0 * pi_const() * r * r * r
+    }
+    return 0.0
+}
+
+export function mass_props_static() -> MassProps {
+    return MassProps { mass: 0.0, inertia: mat3_zero(), inv_mass: 0.0, inv_inertia: mat3_zero() }
+}
+
+function mass_props_diag(m: f64, ixx: f64, iyy: f64, izz: f64) -> MassProps {
+    return MassProps {
+        mass: m,
+        inertia: mat3_diag(ixx, iyy, izz),
+        inv_mass: 1.0 / m,
+        inv_inertia: mat3_diag(1.0 / ixx, 1.0 / iyy, 1.0 / izz)
+    }
+}
+
+# Mass and principal inertia about the centre of mass for uniform density.
+# Planes and heightfields return infinite mass (zero inverse).
+export function shape_mass_props(s: Shape, density: f64) -> MassProps {
+    if s.kind == SHAPE_SPHERE {
+        let m: f64 = density * shape_volume(s)
+        let i: f64 = 0.4 * m * s.radius * s.radius
+        return mass_props_diag(m, i, i, i)
+    }
+    if s.kind == SHAPE_BOX {
+        let m: f64 = density * shape_volume(s)
+        let wx: f64 = 2.0 * s.half.x
+        let wy: f64 = 2.0 * s.half.y
+        let wz: f64 = 2.0 * s.half.z
+        return mass_props_diag(
+            m,
+            m / 12.0 * (wy * wy + wz * wz),
+            m / 12.0 * (wx * wx + wz * wz),
+            m / 12.0 * (wx * wx + wy * wy)
+        )
+    }
+    if s.kind == SHAPE_CAPSULE {
+        # Cylinder along y plus two hemispheres, which together make one sphere.
+        let r: f64 = s.radius
+        let h: f64 = 2.0 * s.half_height
+        let mc: f64 = density * pi_const() * r * r * h
+        let ms: f64 = density * 4.0 / 3.0 * pi_const() * r * r * r
+        let iyy: f64 = 0.5 * mc * r * r + 0.4 * ms * r * r
+        let ixx: f64 = mc * (r * r / 4.0 + h * h / 12.0) + ms * (0.4 * r * r + h * h / 4.0 + 3.0 * h * r / 8.0)
+        return mass_props_diag(mc + ms, ixx, iyy, ixx)
+    }
+    return mass_props_static()
+}
+
+# ---------------------------------------------------------------------------
+# Bounds
+# ---------------------------------------------------------------------------
+
+# World-space bounding box of shape s placed at transform t. A plane returns
+# a very large box.
+export function shape_aabb(s: Shape, t: Transform) -> Aabb {
+    let big: f64 = 1.0e30
+    if s.kind == SHAPE_SPHERE {
+        let e: Vec3 = vec3(s.radius, s.radius, s.radius)
+        return Aabb { lo: vec3_sub(t.pos, e), hi: vec3_add(t.pos, e) }
+    }
+    if s.kind == SHAPE_BOX {
+        let r: Mat3 = quat_to_mat3(t.rot)
+        let e: Vec3 = vec3(
+            absf(r.r0.x) * s.half.x + absf(r.r0.y) * s.half.y + absf(r.r0.z) * s.half.z,
+            absf(r.r1.x) * s.half.x + absf(r.r1.y) * s.half.y + absf(r.r1.z) * s.half.z,
+            absf(r.r2.x) * s.half.x + absf(r.r2.y) * s.half.y + absf(r.r2.z) * s.half.z
+        )
+        return Aabb { lo: vec3_sub(t.pos, e), hi: vec3_add(t.pos, e) }
+    }
+    if s.kind == SHAPE_CAPSULE {
+        let axis: Vec3 = vec3_abs(quat_rotate(t.rot, vec3(0.0, s.half_height, 0.0)))
+        let e: Vec3 = vec3_add(axis, vec3(s.radius, s.radius, s.radius))
+        return Aabb { lo: vec3_sub(t.pos, e), hi: vec3_add(t.pos, e) }
+    }
+    if s.kind == SHAPE_HEIGHTFIELD {
+        let x0: f64 = s.hf_ox
+        let x1: f64 = s.hf_ox + ((s.hf_nx - 1) as f64) * s.hf_cell
+        let z0: f64 = s.hf_oz
+        let z1: f64 = s.hf_oz + ((s.hf_nz - 1) as f64) * s.hf_cell
+        let mut lo: Vec3 = vec3(big, big, big)
+        let mut hi: Vec3 = vec3(-big, -big, -big)
+        for c in 0 to 8 {
+            let px: f64 = if c % 2 == 0 { x0 } else { x1 }
+            let py: f64 = if (c / 2) % 2 == 0 { s.hf_ymin } else { s.hf_ymax }
+            let pz: f64 = if c / 4 == 0 { z0 } else { z1 }
+            let w: Vec3 = transform_apply(t, vec3(px, py, pz))
+            lo = vec3_min(lo, w)
+            hi = vec3_max(hi, w)
+        }
+        return Aabb { lo: lo, hi: hi }
+    }
+    return Aabb { lo: vec3(-big, -big, -big), hi: vec3(big, big, big) }
+}
+
+export function shape_is_static_only(s: Shape) -> bool {
+    return s.kind == SHAPE_PLANE or s.kind == SHAPE_HEIGHTFIELD
+}

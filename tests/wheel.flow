@@ -1,0 +1,85 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.scalar { maxf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_length, vec3_dot, vec3_sub }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle }
+import physics.shapes { shape_box, shape_plane }
+import physics.world { World, world_new, world_step, world_add_body_mass, world_add_static, world_pos, world_lin_vel, world_set_lin_vel, world_apply_force, world_set_material, world_set_pose }
+import physics.wheel { WheelSpec, WheelState, wheel_spec, wheel_update, wheel_apply_suspension, wheel_apply_tire_force, wheel_slip_long, wheel_slip_ratio, wheel_slip_angle }
+
+function main() -> i32 {
+    let g: f64 = 9.81
+    let dt: f64 = 1.0 / 240.0
+    let m: f64 = 800.0
+    let mut w: World = world_new(8, 1)
+    world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    let car: i32 = world_add_body_mass(&w, shape_box(1.0, 0.2, 2.0), vec3(0.0, 1.0, 0.0), quat_identity(), m)
+    # Four wheels: mount below the chassis corners, rest length 0.5 m.
+    let k: f64 = 30000.0
+    let mut specs: array<WheelSpec, 4> = [
+        wheel_spec(car, vec3(-0.8, -0.2, 1.4), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), 0.3, 0.5, 0.2, k, 3000.0),
+        wheel_spec(car, vec3(0.8, -0.2, 1.4), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), 0.3, 0.5, 0.2, k, 3000.0),
+        wheel_spec(car, vec3(-0.8, -0.2, -1.4), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), 0.3, 0.5, 0.2, k, 3000.0),
+        wheel_spec(car, vec3(0.8, -0.2, -1.4), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, 1.0), 0.3, 0.5, 0.2, k, 3000.0)
+    ]
+    let mut load: f64 = 0.0
+    world_set_pose(&w, car, vec3(0.0, 3.0, 0.0), quat_identity())
+    let mut last: WheelState = wheel_update(&w, specs[0], 0.0)
+    world_set_pose(&w, car, vec3(0.0, 1.0, 0.0), quat_identity())
+    tk_check("wheel in the air does not touch", !last.contact)
+    tk_near("airborne wheel has no load", last.normal_load, 0.0, 0.0)
+    tk_near("airborne wheel is fully extended", last.suspension_length, 0.7, 1e-12)
+
+    for step in 0 to 1440 {
+        load = 0.0
+        for i in 0 to 4 {
+            let st: WheelState = wheel_update(&w, specs[i], 0.0)
+            wheel_apply_suspension(&w, specs[i], st)
+            load = load + st.normal_load
+            last = st
+        }
+        world_step(&w, dt)
+    }
+    let comp: f64 = m * g / 4.0 / k
+    tk_near("car settles at the static ride height", world_pos(&w, car).y, 0.3 + 0.5 - comp + 0.2, 0.003)
+    tk_near("sum of wheel loads carries the weight", load, m * g, 0.01 * m * g)
+    let st0: WheelState = wheel_update(&w, specs[0], 0.0)
+    tk_check("wheel touches the ground", st0.contact)
+    tk_near("wheel contact point is on the ground", st0.point.y, 0.0, 1e-9)
+    tk_near("ground normal", st0.normal.y, 1.0, 1e-12)
+    tk_near("compression", st0.compression, comp, 0.003)
+    tk_near("wheel centre height equals the radius", st0.center.y, 0.3, 0.003)
+    tk_near("each wheel carries a quarter", st0.normal_load, m * g / 4.0, 0.02 * m * g / 4.0)
+    tk_near("no vertical creep at rest", world_lin_vel(&w, car).y, 0.0, 0.01)
+
+    # Slip velocities. Give the car a velocity and read them for several steer angles.
+    world_set_lin_vel(&w, car, vec3(3.0, 0.0, 5.0))
+    let sa: WheelState = wheel_update(&w, specs[0], 0.0)
+    tk_near("forward speed is vel_long", sa.vel_long, 5.0, 1e-6)
+    tk_near("sideways speed is vel_lat", sa.vel_lat, 3.0, 1e-6)
+    tk_near("tread slip at zero spin", wheel_slip_long(specs[0], sa, 0.0), -5.0, 1e-6)
+    tk_near("no longitudinal slip when rolling", wheel_slip_long(specs[0], sa, 5.0 / 0.3), 0.0, 1e-6)
+    tk_near("slip ratio when rolling", wheel_slip_ratio(specs[0], sa, 5.0 / 0.3, 0.1), 0.0, 1e-9)
+    tk_near("slip ratio when locked", wheel_slip_ratio(specs[0], sa, 0.0, 0.1), -1.0, 1e-9)
+    tk_near("slip angle", wheel_slip_angle(sa, 0.1), atan2(3.0, 5.0), 1e-9)
+    let phi: f64 = 0.4
+    let ss: WheelState = wheel_update(&w, specs[0], phi)
+    tk_near("steered vel_long", ss.vel_long, 5.0 * cos(phi) + 3.0 * sin(phi), 1e-6)
+    tk_near("steered vel_lat", ss.vel_lat, -5.0 * sin(phi) + 3.0 * cos(phi), 1e-6)
+    tk_near("steered axes are orthonormal", vec3_dot(ss.forward, ss.lateral), 0.0, 1e-12)
+
+    # A lateral tire force of F accelerates the car by F / m.
+    world_set_lin_vel(&w, car, vec3_zero())
+    let x0: f64 = world_lin_vel(&w, car).x
+    for step in 0 to 24 {
+        for i in 0 to 4 {
+            let st: WheelState = wheel_update(&w, specs[i], 0.0)
+            wheel_apply_suspension(&w, specs[i], st)
+            wheel_apply_tire_force(&w, specs[i], st, 0.0, 200.0)
+        }
+        world_step(&w, dt)
+    }
+    # lateral = cross(up, forward) = +x for forward +z; four wheels x 200 N.
+    # Early in the push the body has not rolled yet, so a = F / m.
+    tk_near("tire force accelerates the car", world_lin_vel(&w, car).x, 800.0 / m * 24.0 * dt, 0.03 * 800.0 / m * 24.0 * dt)
+    return tk_finish()
+}

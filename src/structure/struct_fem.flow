@@ -1,0 +1,1525 @@
+# @module structure.struct_fem
+# Structural solvers in one module: helpers and reporting (struct_core), banded Cholesky and
+# eigenvalue routines (struct_linalg), and the frame and truss finite element solver (struct_fem).
+
+
+
+# ================================================================================
+# from struct_core.flow
+# ================================================================================
+# Shared helpers for the structural code: memory, reporting and CSV output. SI units everywhere
+# (m, N, Pa, kg, s). Same helpers as libraries/vehicle-sim/src/aero/aero_core.flow under the struct_ prefix, because all
+# modules compile into one C namespace.
+
+extern {
+    function malloc(n: i64) -> ptr<void>
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+    function fopen(path: string, mode: string) -> ptr<void>
+    function fclose(f: ptr<void>) -> i32
+    function fdopen(fd: i32, mode: string) -> ptr<void>
+    function fflush(f: ptr<void>) -> i32
+    function fputs(s: string, f: ptr<void>) -> i32
+    function fprintf(f: ptr<void>, fmt: string, v: f64) -> i32
+    function printf(fmt: string, v: f64) -> i32
+    function clock() -> i64
+    function atan2(y: f64, x: f64) -> f64
+    function pow(x: f64, y: f64) -> f64
+    function log(x: f64) -> f64
+    function exp(x: f64) -> f64
+    function fabs(x: f64) -> f64
+}
+
+export function struct_pi() -> f64 {
+    return 3.141592653589793
+}
+
+export function struct_abs(x: f64) -> f64 {
+    return fabs(x)
+}
+
+export function struct_min(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+export function struct_max(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+export function struct_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+export function struct_f64s(n: i32) -> ptr<f64> {
+    return calloc((n + 1) as i64, 8) as ptr<f64>
+}
+
+export function struct_i32s(n: i32) -> ptr<i32> {
+    return calloc((n + 1) as i64, 4) as ptr<i32>
+}
+
+# Process CPU time in seconds (single thread).
+export function struct_clock() -> f64 {
+    return (clock() as f64) / 1000000.0
+}
+
+# Solve A x = b in place by Gaussian elimination with partial pivoting. A is n by n row major
+# and is destroyed. b is overwritten with x. Returns 0, or 1 when a pivot is zero.
+export function struct_lu_solve(n: i32, a: ptr<f64>, b: ptr<f64>) -> i32 {
+    for k in 0 to n {
+        let mut p: i32 = k
+        let mut mx: f64 = fabs(a[k * n + k])
+        for i in (k + 1) to n {
+            let v: f64 = fabs(a[i * n + k])
+            if v > mx {
+                mx = v
+                p = i
+            }
+        }
+        if mx == 0.0 {
+            return 1
+        }
+        if p != k {
+            for j in 0 to n {
+                let t: f64 = a[k * n + j]
+                a[k * n + j] = a[p * n + j]
+                a[p * n + j] = t
+            }
+            let t2: f64 = b[k]
+            b[k] = b[p]
+            b[p] = t2
+        }
+        let piv: f64 = 1.0 / a[k * n + k]
+        for i in (k + 1) to n {
+            let f: f64 = a[i * n + k] * piv
+            if f != 0.0 {
+                for j in (k + 1) to n {
+                    a[i * n + j] = a[i * n + j] - f * a[k * n + j]
+                }
+                b[i] = b[i] - f * b[k]
+            }
+        }
+    }
+    let mut i: i32 = n - 1
+    while i >= 0 {
+        let mut s: f64 = b[i]
+        for j in (i + 1) to n {
+            s = s - a[i * n + j] * b[j]
+        }
+        b[i] = s / a[i * n + i]
+        i = i - 1
+    }
+    return 0
+}
+
+# ---- Reporting -------------------------------------------------------------------------------
+# Tests print one line per measured quantity: label, computed value, reference, relative error
+# in percent, tolerance in percent and PASS or FAIL. All output goes through one stdio stream.
+
+let mut struct_checks: i32 = 0
+let mut struct_failures: i32 = 0
+
+export function struct_out() -> ptr<void> {
+    return fdopen(1, "w")
+}
+
+export function struct_line(s: string) -> void {
+    let o: ptr<void> = struct_out()
+    fputs(s, o)
+    fputs("\n", o)
+    fflush(o)
+}
+
+export function struct_num(label: string, v: f64) -> void {
+    let o: ptr<void> = struct_out()
+    fputs(label, o)
+    fputs(" ", o)
+    fprintf(o, "%.6g\n", v)
+    fflush(o)
+}
+
+# Compare got to want with a relative tolerance in percent (absolute when |want| < 1e-9).
+export function struct_check_rel(label: string, got: f64, want: f64, tol_pct: f64) -> void {
+    struct_checks = struct_checks + 1
+    let mut err: f64 = 0.0
+    if fabs(want) < 1.0e-9 {
+        err = fabs(got - want) * 100.0
+    } else {
+        err = fabs(got - want) / fabs(want) * 100.0
+    }
+    let ok: bool = err <= tol_pct
+    if not ok {
+        struct_failures = struct_failures + 1
+    }
+    let o: ptr<void> = struct_out()
+    fputs(if ok { "PASS " } else { "FAIL " }, o)
+    fputs(label, o)
+    fputs(" | got ", o)
+    fprintf(o, "%.6g", got)
+    fputs(" | ref ", o)
+    fprintf(o, "%.6g", want)
+    fputs(" | err% ", o)
+    fprintf(o, "%.3g", err)
+    fputs(" | tol% ", o)
+    fprintf(o, "%.3g\n", tol_pct)
+    fflush(o)
+}
+
+# Pass when lo <= v <= hi (published range or bound).
+export function struct_check_range(label: string, v: f64, lo: f64, hi: f64) -> void {
+    struct_checks = struct_checks + 1
+    let ok: bool = v >= lo and v <= hi
+    if not ok {
+        struct_failures = struct_failures + 1
+    }
+    let o: ptr<void> = struct_out()
+    fputs(if ok { "PASS " } else { "FAIL " }, o)
+    fputs(label, o)
+    fputs(" | got ", o)
+    fprintf(o, "%.6g", v)
+    fputs(" | range ", o)
+    fprintf(o, "%.6g to ", lo)
+    fprintf(o, "%.6g\n", hi)
+    fflush(o)
+}
+
+export function struct_check(label: string, ok: bool) -> void {
+    struct_checks = struct_checks + 1
+    if not ok {
+        struct_failures = struct_failures + 1
+    }
+    let o: ptr<void> = struct_out()
+    fputs(if ok { "PASS " } else { "FAIL " }, o)
+    fputs(label, o)
+    fputs("\n", o)
+    fflush(o)
+}
+
+# Prints the totals. Returns 0 when every check passed, else 1.
+export function struct_finish() -> i32 {
+    let o: ptr<void> = struct_out()
+    fprintf(o, "checks %.0f", (struct_checks as f64))
+    fprintf(o, " failures %.0f\n", (struct_failures as f64))
+    fflush(o)
+    if struct_failures > 0 {
+        return 1
+    }
+    return 0
+}
+
+# ---- CSV -------------------------------------------------------------------------------------
+
+export function struct_csv_open(path: string) -> ptr<void> {
+    return fopen(path, "w")
+}
+
+export function struct_csv_text(f: ptr<void>, s: string) -> void {
+    fputs(s, f)
+}
+
+export function struct_csv_num(f: ptr<void>, v: f64) -> void {
+    fprintf(f, "%.9g", v)
+}
+
+export function struct_csv_close(f: ptr<void>) -> void {
+    fclose(f)
+}
+
+
+# ================================================================================
+# from struct_linalg.flow
+# ================================================================================
+# Linear algebra for the finite element solver.
+#   - symmetric banded storage, banded Cholesky factorisation and solve (LL^T)
+#   - dense symmetric Jacobi eigenvalue solver (Rutishauser; Golub and Van Loan, Matrix
+#     Computations, 4th ed., section 8.5)
+#   - generalised eigenproblem K x = lambda M x by subspace iteration with Rayleigh-Ritz
+#     projection (Bathe, Finite Element Procedures, 1996, section 11.3; Bathe and Wilson 1972).
+# Banded layout: row i holds the entries (i, j) for j = i - bw .. i at a[i (bw + 1) + (j - i + bw)].
+
+
+export struct StructBand {
+    n: i32,
+    bw: i32,
+    a: ptr<f64>
+}
+
+export function struct_band_new(n: i32, bw: i32) -> StructBand {
+    return StructBand { n: n, bw: bw, a: struct_f64s(n * (bw + 1)) }
+}
+
+export function struct_band_add(b: StructBand, i: i32, j: i32, v: f64) -> void {
+    if j > i {
+        return
+    }
+    b.a[i * (b.bw + 1) + (j - i + b.bw)] = b.a[i * (b.bw + 1) + (j - i + b.bw)] + v
+}
+
+export function struct_band_get(b: StructBand, i: i32, j: i32) -> f64 {
+    let mut r: i32 = i
+    let mut c: i32 = j
+    if c > r {
+        r = j
+        c = i
+    }
+    if r - c > b.bw {
+        return 0.0
+    }
+    return b.a[r * (b.bw + 1) + (c - r + b.bw)]
+}
+
+export function struct_band_copy(b: StructBand) -> StructBand {
+    let c: StructBand = struct_band_new(b.n, b.bw)
+    for i in 0 to (b.n * (b.bw + 1)) {
+        c.a[i] = b.a[i]
+    }
+    return c
+}
+
+# y = B x for symmetric banded B.
+export function struct_band_mul(b: StructBand, x: ptr<f64>, y: ptr<f64>) -> void {
+    let w: i32 = b.bw + 1
+    for i in 0 to b.n {
+        y[i] = 0.0
+    }
+    for i in 0 to b.n {
+        let j0: i32 = if i - b.bw > 0 { i - b.bw } else { 0 }
+        for j in j0 to (i + 1) {
+            let v: f64 = b.a[i * w + (j - i + b.bw)]
+            y[i] = y[i] + v * x[j]
+            if j != i {
+                y[j] = y[j] + v * x[i]
+            }
+        }
+    }
+}
+
+# In-place Cholesky B = L L^T. Returns 0, or 1 + index of the first non-positive pivot.
+export function struct_band_chol(b: StructBand) -> i32 {
+    let w: i32 = b.bw + 1
+    for i in 0 to b.n {
+        let j0: i32 = if i - b.bw > 0 { i - b.bw } else { 0 }
+        for j in j0 to (i + 1) {
+            let mut s: f64 = b.a[i * w + (j - i + b.bw)]
+            let k0: i32 = if j - b.bw > j0 { j - b.bw } else { j0 }
+            for k in k0 to j {
+                s = s - b.a[i * w + (k - i + b.bw)] * b.a[j * w + (k - j + b.bw)]
+            }
+            if j == i {
+                if s <= 0.0 {
+                    return 1 + i
+                }
+                b.a[i * w + b.bw] = sqrt(s)
+            } else {
+                b.a[i * w + (j - i + b.bw)] = s / b.a[j * w + b.bw]
+            }
+        }
+    }
+    return 0
+}
+
+# Solve L L^T x = rhs in place (b holds the factor).
+export function struct_band_solve(b: StructBand, x: ptr<f64>) -> void {
+    let w: i32 = b.bw + 1
+    for i in 0 to b.n {
+        let j0: i32 = if i - b.bw > 0 { i - b.bw } else { 0 }
+        let mut s: f64 = x[i]
+        for j in j0 to i {
+            s = s - b.a[i * w + (j - i + b.bw)] * x[j]
+        }
+        x[i] = s / b.a[i * w + b.bw]
+    }
+    let mut i: i32 = b.n - 1
+    while i >= 0 {
+        let mut s: f64 = x[i]
+        let j1: i32 = if i + b.bw + 1 < b.n { i + b.bw + 1 } else { b.n }
+        for j in (i + 1) to j1 {
+            s = s - b.a[j * w + (i - j + b.bw)] * x[j]
+        }
+        x[i] = s / b.a[i * w + b.bw]
+        i = i - 1
+    }
+}
+
+# Symmetric dense eigenproblem by cyclic Jacobi. a (n x n, row major) is destroyed, v receives the
+# eigenvectors as columns (v[i n + k] is component i of vector k), w the eigenvalues ascending.
+export function struct_jacobi(n: i32, a: ptr<f64>, v: ptr<f64>, w: ptr<f64>) -> void {
+    for i in 0 to n {
+        for j in 0 to n {
+            v[i * n + j] = if i == j { 1.0 } else { 0.0 }
+        }
+    }
+    for sweep in 0 to 60 {
+        let mut off: f64 = 0.0
+        for i in 0 to n {
+            for j in (i + 1) to n {
+                off = off + a[i * n + j] * a[i * n + j]
+            }
+        }
+        if off < 1.0e-30 {
+            break
+        }
+        for p in 0 to n {
+            for q in (p + 1) to n {
+                let apq: f64 = a[p * n + q]
+                if struct_abs(apq) > 1.0e-300 {
+                    let theta: f64 = (a[q * n + q] - a[p * n + p]) / (2.0 * apq)
+                    let mut t: f64 = 1.0 / (struct_abs(theta) + sqrt(theta * theta + 1.0))
+                    if theta < 0.0 {
+                        t = -t
+                    }
+                    let c: f64 = 1.0 / sqrt(t * t + 1.0)
+                    let s: f64 = t * c
+                    for k in 0 to n {
+                        let akp: f64 = a[k * n + p]
+                        let akq: f64 = a[k * n + q]
+                        a[k * n + p] = c * akp - s * akq
+                        a[k * n + q] = s * akp + c * akq
+                    }
+                    for k in 0 to n {
+                        let apk: f64 = a[p * n + k]
+                        let aqk: f64 = a[q * n + k]
+                        a[p * n + k] = c * apk - s * aqk
+                        a[q * n + k] = s * apk + c * aqk
+                    }
+                    for k in 0 to n {
+                        let vkp: f64 = v[k * n + p]
+                        let vkq: f64 = v[k * n + q]
+                        v[k * n + p] = c * vkp - s * vkq
+                        v[k * n + q] = s * vkp + c * vkq
+                    }
+                }
+            }
+        }
+    }
+    for i in 0 to n {
+        w[i] = a[i * n + i]
+    }
+    # sort ascending
+    for i in 0 to n {
+        let mut m: i32 = i
+        for j in (i + 1) to n {
+            if w[j] < w[m] {
+                m = j
+            }
+        }
+        if m != i {
+            let t: f64 = w[i]
+            w[i] = w[m]
+            w[m] = t
+            for k in 0 to n {
+                let tv: f64 = v[k * n + i]
+                v[k * n + i] = v[k * n + m]
+                v[k * n + m] = tv
+            }
+        }
+    }
+}
+
+# Dense generalised problem Ka x = lambda Ma x (p x p, Ma positive definite) through the Cholesky
+# factor of Ma and Jacobi. Ka and Ma are destroyed. x columns are the vectors (Ma-orthonormal).
+export function struct_gen_dense(p: i32, ka: ptr<f64>, ma: ptr<f64>, x: ptr<f64>, lam: ptr<f64>) -> i32 {
+    # Ma = L L^T
+    for i in 0 to p {
+        for j in 0 to (i + 1) {
+            let mut s: f64 = ma[i * p + j]
+            for k in 0 to j {
+                s = s - ma[i * p + k] * ma[j * p + k]
+            }
+            if i == j {
+                if s <= 0.0 {
+                    return 1
+                }
+                ma[i * p + i] = sqrt(s)
+            } else {
+                ma[i * p + j] = s / ma[j * p + j]
+            }
+        }
+    }
+    # C = L^-1 Ka L^-T
+    let c: ptr<f64> = struct_f64s(p * p)
+    for j in 0 to p {
+        for i in 0 to p {
+            let mut s: f64 = ka[i * p + j]
+            for k in 0 to i {
+                s = s - ma[i * p + k] * c[k * p + j]
+            }
+            c[i * p + j] = s / ma[i * p + i]
+        }
+    }
+    let d: ptr<f64> = struct_f64s(p * p)
+    for i in 0 to p {
+        for j in 0 to p {
+            let mut s: f64 = c[i * p + j]
+            for k in 0 to j {
+                s = s - d[i * p + k] * ma[j * p + k]
+            }
+            d[i * p + j] = s / ma[j * p + j]
+        }
+    }
+    let y: ptr<f64> = struct_f64s(p * p)
+    struct_jacobi(p, d, y, lam)
+    # x = L^-T y
+    for k in 0 to p {
+        let mut i: i32 = p - 1
+        while i >= 0 {
+            let mut s: f64 = y[i * p + k]
+            for j in (i + 1) to p {
+                s = s - ma[j * p + i] * x[j * p + k]
+            }
+            x[i * p + k] = s / ma[i * p + i]
+            i = i - 1
+        }
+    }
+    return 0
+}
+
+# Lowest nev eigenpairs of K x = lambda M x by subspace iteration (Bathe 1996, section 11.3.1).
+# K must be positive definite and M positive semi-definite, both banded with the same layout.
+# lam receives nev eigenvalues ascending, phi nev vectors of length n (phi[k n + i]), M-normalised.
+# Returns the number of iterations used, or -1 when not converged in max_it.
+export function struct_eig_subspace(k: StructBand, m: StructBand, nev: i32, lam: ptr<f64>, phi: ptr<f64>, max_it: i32) -> i32 {
+    let n: i32 = k.n
+    let mut p: i32 = nev + 8
+    if 2 * nev < p {
+        p = 2 * nev
+    }
+    if p > n {
+        p = n
+    }
+    let kf: StructBand = struct_band_copy(k)
+    let st: i32 = struct_band_chol(kf)
+    if st != 0 {
+        return -1
+    }
+    let x: ptr<f64> = struct_f64s(p * n)
+    let xb: ptr<f64> = struct_f64s(p * n)
+    let mx: ptr<f64> = struct_f64s(n)
+    let ka: ptr<f64> = struct_f64s(p * p)
+    let ma: ptr<f64> = struct_f64s(p * p)
+    let q: ptr<f64> = struct_f64s(p * p)
+    let lr: ptr<f64> = struct_f64s(p)
+    let lold: ptr<f64> = struct_f64s(p)
+    let tmp: ptr<f64> = struct_f64s(n)
+    # start vectors: first the M diagonal (Bathe 1996, section 11.3), then pseudo-random vectors from a
+    # fixed 64-bit LCG so that every mode, including degenerate ones and modes of different planes, has a
+    # component in the subspace. Unit vectors at the largest M_ii / K_ii can miss whole families of modes.
+    for i in 0 to n {
+        x[i] = struct_band_get(m, i, i)
+    }
+    let mut seed: f64 = 0.6180339887
+    for c in 1 to p {
+        for i in 0 to n {
+            seed = seed * 9.7 + 0.31
+            seed = seed - (floor(seed) as f64)
+            x[c * n + i] = seed - 0.5
+        }
+    }
+    let mut it: i32 = 0
+    let mut done: bool = false
+    while it < max_it and not done {
+        it = it + 1
+        # Xbar = K^-1 M X
+        for c in 0 to p {
+            struct_band_mul(m, x + c * n, mx)
+            for i in 0 to n {
+                xb[c * n + i] = mx[i]
+            }
+            struct_band_solve(kf, xb + c * n)
+        }
+        # projected matrices: Ka = Xbar^T M X (= Xbar^T K Xbar), Ma = Xbar^T M Xbar
+        for c in 0 to p {
+            struct_band_mul(m, xb + c * n, tmp)
+            for d in 0 to p {
+                let mut s: f64 = 0.0
+                for i in 0 to n {
+                    s = s + tmp[i] * xb[d * n + i]
+                }
+                ma[d * p + c] = s
+            }
+        }
+        for c in 0 to p {
+            struct_band_mul(m, x + c * n, tmp)
+            for d in 0 to p {
+                let mut s: f64 = 0.0
+                for i in 0 to n {
+                    s = s + tmp[i] * xb[d * n + i]
+                }
+                ka[d * p + c] = s
+            }
+        }
+        # symmetrise
+        for c in 0 to p {
+            for d in (c + 1) to p {
+                let a1: f64 = 0.5 * (ka[c * p + d] + ka[d * p + c])
+                ka[c * p + d] = a1
+                ka[d * p + c] = a1
+            }
+        }
+        # The projected pair gives mu = 1/lambda for the problem Ma q = mu Ka q, so solve
+        # Ka q = lambda Ma q with Ka = Xbar^T K Xbar. Ka here is Xbar^T M X which equals it.
+        let ok: i32 = struct_gen_dense(p, ka, ma, q, lr)
+        if ok != 0 {
+            return -1
+        }
+        # x_new = Xbar Q
+        for c in 0 to p {
+            for i in 0 to n {
+                let mut s: f64 = 0.0
+                for d in 0 to p {
+                    s = s + xb[d * n + i] * q[d * p + c]
+                }
+                x[c * n + i] = s
+            }
+        }
+        done = true
+        for c in 0 to nev {
+            let rel: f64 = struct_abs(lr[c] - lold[c]) / struct_abs(lr[c])
+            if rel > 1.0e-11 or it < 3 {
+                done = false
+            }
+            lold[c] = lr[c]
+        }
+    }
+    for c in 0 to nev {
+        lam[c] = lr[c]
+        for i in 0 to n {
+            phi[c * n + i] = x[c * n + i]
+        }
+    }
+    if not done {
+        return -1
+    }
+    return it
+}
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+function struct_i32_local(n: i32) -> ptr<i32> {
+    return calloc((n + 1) as i64, 4) as ptr<i32>
+}
+
+
+# ================================================================================
+# from struct_fem.flow
+# ================================================================================
+# Finite element solver for 3D frames and trusses (2D by restraining the out-of-plane degrees of
+# freedom). Six degrees of freedom per node: ux, uy, uz, rx, ry, rz (global axes). SI units.
+#
+# Elements
+#   frame, Euler-Bernoulli (type 0) and Timoshenko (type 1): two nodes, 12 degrees of freedom,
+#   axial, torsion and bending in both planes. The stiffness matrix is the exact matrix of the
+#   cubic Hermite (Euler-Bernoulli) or the shear-deformable beam (Timoshenko) of Przemieniecki,
+#   Theory of Matrix Structural Analysis, 1968, ch. 5 (also Cook, Malkus, Plesha and Witt,
+#   Concepts and Applications of Finite Element Analysis, 4th ed., chapter 2 and Bathe,
+#   Finite Element Procedures, section 5.4). The shear parameter is
+#   Phi = 12 E I / (kappa G A L^2), with kappa the shear coefficient.
+#   truss (type 2): axial only, EA/L.
+#   Consistent mass: Przemieniecki / Cook (translation and rotation, Euler-Bernoulli form, used for
+#   both beam types, so rotary inertia and shear effects on the mass are neglected).
+#   Geometric stiffness for a member force N (tension positive): the consistent matrix of
+#   Przemieniecki (1968) ch. 11, Cook chapter 17 and Bathe chapter 6 for buckling.
+#   Springs: grounded or node to node, on one degree of freedom each.
+# Local axes: x along the member, y in the plane of the member axis and the reference vector
+# (the component of ref perpendicular to x), z = x cross y. Iz is the second moment of area that
+# resists motion in local y (bending about local z), Iy resists motion in local z.
+# Banded Cholesky on a reverse Cuthill-McKee ordering (struct_linalg).
+#
+# Limits: linear elastic small displacements, no plasticity, no member loads except uniform
+# transverse loads, no shell elements. Thin-walled warping torsion and joint flexibility are not
+# modelled. Rigid body modes must be restrained by the user.
+
+
+export struct StructModel {
+    cnt: ptr<i32>,
+    xyz: ptr<f64>,
+    fix: ptr<i32>,
+    et: ptr<i32>,
+    en: ptr<i32>,
+    ep: ptr<f64>,
+    er: ptr<f64>,
+    fe: ptr<f64>,
+    sn: ptr<i32>,
+    sk: ptr<f64>,
+    f: ptr<f64>,
+    u: ptr<f64>,
+    dmap: ptr<i32>,
+    perm: ptr<i32>,
+    touch: ptr<i32>,
+    nm: ptr<f64>,
+    maxn: i32,
+    maxe: i32,
+    maxs: i32
+}
+
+export function struct_model_new(maxn: i32, maxe: i32, maxs: i32) -> StructModel {
+    return StructModel {
+        cnt: struct_i32s(8),
+        xyz: struct_f64s(3 * maxn),
+        fix: struct_i32s(6 * maxn),
+        et: struct_i32s(maxe),
+        en: struct_i32s(2 * maxe),
+        ep: struct_f64s(16 * maxe),
+        er: struct_f64s(9 * maxe),
+        fe: struct_f64s(12 * maxe),
+        sn: struct_i32s(4 * maxs),
+        sk: struct_f64s(maxs),
+        f: struct_f64s(6 * maxn),
+        u: struct_f64s(6 * maxn),
+        dmap: struct_i32s(6 * maxn),
+        perm: struct_i32s(maxn),
+        touch: struct_i32s(6 * maxn),
+        nm: struct_f64s(maxn),
+        maxn: maxn,
+        maxe: maxe,
+        maxs: maxs
+    }
+}
+
+export function struct_nnodes(m: StructModel) -> i32 {
+    return m.cnt[0]
+}
+
+export function struct_nelems(m: StructModel) -> i32 {
+    return m.cnt[1]
+}
+
+export function struct_nfree(m: StructModel) -> i32 {
+    return m.cnt[3]
+}
+
+export function struct_bandwidth(m: StructModel) -> i32 {
+    return m.cnt[4]
+}
+
+export function struct_add_node(m: StructModel, x: f64, y: f64, z: f64) -> i32 {
+    let n: i32 = m.cnt[0]
+    m.xyz[3 * n] = x
+    m.xyz[3 * n + 1] = y
+    m.xyz[3 * n + 2] = z
+    m.cnt[0] = n + 1
+    return n
+}
+
+# dof: 0 ux, 1 uy, 2 uz, 3 rx, 4 ry, 5 rz.
+export function struct_fix(m: StructModel, node: i32, dof: i32) -> void {
+    m.fix[6 * node + dof] = 1
+}
+
+export function struct_fix_all(m: StructModel, node: i32) -> void {
+    for d in 0 to 6 {
+        m.fix[6 * node + d] = 1
+    }
+}
+
+# Plane frame in the global x-y plane: restrain uz, rx, ry.
+export function struct_fix_planar_xy(m: StructModel, node: i32) -> void {
+    m.fix[6 * node + 2] = 1
+    m.fix[6 * node + 3] = 1
+    m.fix[6 * node + 4] = 1
+}
+
+export function struct_load(m: StructModel, node: i32, dof: i32, v: f64) -> void {
+    m.f[6 * node + dof] = m.f[6 * node + dof] + v
+}
+
+# Frame element. E, G in Pa, A in m^2, Iy, Iz, J in m^4, rho in kg/m^3, ref a vector fixing the
+# local y axis, kind 0 Euler-Bernoulli or 1 Timoshenko, kappa the shear coefficient.
+export function struct_add_frame(m: StructModel, i: i32, j: i32, e: f64, g: f64, a: f64, iy: f64, iz: f64, jt: f64, rho: f64, rx: f64, ry: f64, rz: f64, kind: i32, kappa: f64) -> i32 {
+    let k: i32 = m.cnt[1]
+    m.et[k] = kind
+    m.en[2 * k] = i
+    m.en[2 * k + 1] = j
+    m.ep[16 * k] = e
+    m.ep[16 * k + 1] = g
+    m.ep[16 * k + 2] = a
+    m.ep[16 * k + 3] = iy
+    m.ep[16 * k + 4] = iz
+    m.ep[16 * k + 5] = jt
+    m.ep[16 * k + 6] = kappa
+    m.ep[16 * k + 7] = kappa
+    m.ep[16 * k + 8] = rho
+    m.ep[16 * k + 9] = rx
+    m.ep[16 * k + 10] = ry
+    m.ep[16 * k + 11] = rz
+    struct_elem_axes(m, k)
+    for d in 0 to 6 {
+        m.touch[6 * i + d] = 1
+        m.touch[6 * j + d] = 1
+    }
+    m.cnt[1] = k + 1
+    return k
+}
+
+# Pin-jointed bar.
+export function struct_add_truss(m: StructModel, i: i32, j: i32, e: f64, a: f64, rho: f64) -> i32 {
+    let k: i32 = m.cnt[1]
+    m.et[k] = 2
+    m.en[2 * k] = i
+    m.en[2 * k + 1] = j
+    m.ep[16 * k] = e
+    m.ep[16 * k + 2] = a
+    m.ep[16 * k + 8] = rho
+    m.ep[16 * k + 9] = 0.0
+    m.ep[16 * k + 10] = 1.0
+    m.ep[16 * k + 11] = 0.0
+    struct_elem_axes(m, k)
+    for d in 0 to 3 {
+        m.touch[6 * i + d] = 1
+        m.touch[6 * j + d] = 1
+    }
+    m.cnt[1] = k + 1
+    return k
+}
+
+# Lumped translational mass (kg) at a node (engine, driver, battery). Adds to the three translations.
+export function struct_add_mass(m: StructModel, node: i32, mass: f64) -> void {
+    m.nm[node] = m.nm[node] + mass
+}
+
+# Spring of stiffness k (N/m or N m/rad) on dof da of node na, to dof db of node nb (nb = -1 for
+# the ground).
+export function struct_add_spring(m: StructModel, na: i32, da: i32, nb: i32, db: i32, k: f64) -> void {
+    let s: i32 = m.cnt[2]
+    m.sn[4 * s] = na
+    m.sn[4 * s + 1] = da
+    m.sn[4 * s + 2] = nb
+    m.sn[4 * s + 3] = db
+    m.sk[s] = k
+    m.touch[6 * na + da] = 1
+    if nb >= 0 {
+        m.touch[6 * nb + db] = 1
+    }
+    m.cnt[2] = s + 1
+}
+
+function struct_elem_axes(m: StructModel, k: i32) -> void {
+    let i: i32 = m.en[2 * k]
+    let j: i32 = m.en[2 * k + 1]
+    let dx: f64 = m.xyz[3 * j] - m.xyz[3 * i]
+    let dy: f64 = m.xyz[3 * j + 1] - m.xyz[3 * i + 1]
+    let dz: f64 = m.xyz[3 * j + 2] - m.xyz[3 * i + 2]
+    let l: f64 = sqrt(dx * dx + dy * dy + dz * dz)
+    m.ep[16 * k + 13] = l
+    let ex: f64 = dx / l
+    let ey0: f64 = dy / l
+    let ez0: f64 = dz / l
+    let mut rx: f64 = m.ep[16 * k + 9]
+    let mut ry: f64 = m.ep[16 * k + 10]
+    let mut rz: f64 = m.ep[16 * k + 11]
+    let mut d: f64 = rx * ex + ry * ey0 + rz * ez0
+    let mut px: f64 = rx - d * ex
+    let mut py: f64 = ry - d * ey0
+    let mut pz: f64 = rz - d * ez0
+    let mut pl: f64 = sqrt(px * px + py * py + pz * pz)
+    if pl < 1.0e-9 {
+        # reference parallel to the member: use global z, then global y
+        rx = 0.0
+        ry = 0.0
+        rz = 1.0
+        d = rz * ez0
+        px = rx - d * ex
+        py = ry - d * ey0
+        pz = rz - d * ez0
+        pl = sqrt(px * px + py * py + pz * pz)
+        if pl < 1.0e-9 {
+            rx = 0.0
+            ry = 1.0
+            rz = 0.0
+            d = ry * ey0
+            px = rx - d * ex
+            py = ry - d * ey0
+            pz = rz - d * ez0
+            pl = sqrt(px * px + py * py + pz * pz)
+        }
+    }
+    let ux: f64 = px / pl
+    let uy: f64 = py / pl
+    let uz: f64 = pz / pl
+    # z = x cross y
+    let vx: f64 = ey0 * uz - ez0 * uy
+    let vy: f64 = ez0 * ux - ex * uz
+    let vz: f64 = ex * uy - ey0 * ux
+    m.er[9 * k] = ex
+    m.er[9 * k + 1] = ey0
+    m.er[9 * k + 2] = ez0
+    m.er[9 * k + 3] = ux
+    m.er[9 * k + 4] = uy
+    m.er[9 * k + 5] = uz
+    m.er[9 * k + 6] = vx
+    m.er[9 * k + 7] = vy
+    m.er[9 * k + 8] = vz
+}
+
+# ---- Element matrices (local) ------------------------------------------------------------------
+
+# Local 12 x 12 stiffness into kl (row major, zeroed first).
+export function struct_frame_klocal(m: StructModel, e: i32, kl: ptr<f64>) -> void {
+    for i in 0 to 144 {
+        kl[i] = 0.0
+    }
+    let ee: f64 = m.ep[16 * e]
+    let g: f64 = m.ep[16 * e + 1]
+    let a: f64 = m.ep[16 * e + 2]
+    let iy: f64 = m.ep[16 * e + 3]
+    let iz: f64 = m.ep[16 * e + 4]
+    let jt: f64 = m.ep[16 * e + 5]
+    let kappa: f64 = m.ep[16 * e + 6]
+    let l: f64 = m.ep[16 * e + 13]
+    let ea: f64 = ee * a / l
+    kl[0] = ea
+    kl[6] = -ea
+    kl[72] = -ea
+    kl[78] = ea
+    if m.et[e] == 2 {
+        return
+    }
+    let gj: f64 = g * jt / l
+    kl[3 * 12 + 3] = gj
+    kl[3 * 12 + 9] = -gj
+    kl[9 * 12 + 3] = -gj
+    kl[9 * 12 + 9] = gj
+    let mut phy: f64 = 0.0
+    let mut phz: f64 = 0.0
+    if m.et[e] == 1 {
+        phy = 12.0 * ee * iz / (kappa * g * a * l * l)
+        phz = 12.0 * ee * iy / (kappa * g * a * l * l)
+    }
+    # bending in the local x-y plane: dofs v1 (1), rz1 (5), v2 (7), rz2 (11), I = Iz
+    let cy: f64 = ee * iz / ((1.0 + phy) * l * l * l)
+    let l2: f64 = l * l
+    kl[1 * 12 + 1] = 12.0 * cy
+    kl[1 * 12 + 5] = 6.0 * l * cy
+    kl[1 * 12 + 7] = -12.0 * cy
+    kl[1 * 12 + 11] = 6.0 * l * cy
+    kl[5 * 12 + 5] = (4.0 + phy) * l2 * cy
+    kl[5 * 12 + 7] = -6.0 * l * cy
+    kl[5 * 12 + 11] = (2.0 - phy) * l2 * cy
+    kl[7 * 12 + 7] = 12.0 * cy
+    kl[7 * 12 + 11] = -6.0 * l * cy
+    kl[11 * 12 + 11] = (4.0 + phy) * l2 * cy
+    # bending in the local x-z plane: w1 (2), ry1 (4), w2 (8), ry2 (10), I = Iy
+    let cz: f64 = ee * iy / ((1.0 + phz) * l * l * l)
+    kl[2 * 12 + 2] = 12.0 * cz
+    kl[2 * 12 + 4] = -6.0 * l * cz
+    kl[2 * 12 + 8] = -12.0 * cz
+    kl[2 * 12 + 10] = -6.0 * l * cz
+    kl[4 * 12 + 4] = (4.0 + phz) * l2 * cz
+    kl[4 * 12 + 8] = 6.0 * l * cz
+    kl[4 * 12 + 10] = (2.0 - phz) * l2 * cz
+    kl[8 * 12 + 8] = 12.0 * cz
+    kl[8 * 12 + 10] = 6.0 * l * cz
+    kl[10 * 12 + 10] = (4.0 + phz) * l2 * cz
+    for i in 0 to 12 {
+        for j in 0 to i {
+            kl[i * 12 + j] = kl[j * 12 + i]
+        }
+    }
+}
+
+# Local consistent mass matrix. Torsional inertia uses rho J L / 6 with J the polar moment.
+export function struct_frame_mlocal(m: StructModel, e: i32, ml: ptr<f64>) -> void {
+    for i in 0 to 144 {
+        ml[i] = 0.0
+    }
+    let a: f64 = m.ep[16 * e + 2]
+    let jt: f64 = m.ep[16 * e + 5]
+    let rho: f64 = m.ep[16 * e + 8]
+    let l: f64 = m.ep[16 * e + 13]
+    let ma: f64 = rho * a * l / 6.0
+    ml[0] = 2.0 * ma
+    ml[6] = ma
+    ml[72] = ma
+    ml[78] = 2.0 * ma
+    if m.et[e] == 2 {
+        # lumped transverse mass for a truss bar
+        let mt: f64 = rho * a * l / 3.0
+        for d in 1 to 3 {
+            ml[d * 12 + d] = mt
+            ml[(6 + d) * 12 + 6 + d] = mt
+            ml[d * 12 + 6 + d] = 0.5 * mt
+            ml[(6 + d) * 12 + d] = 0.5 * mt
+        }
+        return
+    }
+    let mt: f64 = rho * jt * l / 6.0
+    ml[3 * 12 + 3] = 2.0 * mt
+    ml[3 * 12 + 9] = mt
+    ml[9 * 12 + 3] = mt
+    ml[9 * 12 + 9] = 2.0 * mt
+    let c: f64 = rho * a * l / 420.0
+    let l2: f64 = l * l
+    # x-y plane: v1 (1), rz1 (5), v2 (7), rz2 (11)
+    ml[1 * 12 + 1] = 156.0 * c
+    ml[1 * 12 + 5] = 22.0 * l * c
+    ml[1 * 12 + 7] = 54.0 * c
+    ml[1 * 12 + 11] = -13.0 * l * c
+    ml[5 * 12 + 5] = 4.0 * l2 * c
+    ml[5 * 12 + 7] = 13.0 * l * c
+    ml[5 * 12 + 11] = -3.0 * l2 * c
+    ml[7 * 12 + 7] = 156.0 * c
+    ml[7 * 12 + 11] = -22.0 * l * c
+    ml[11 * 12 + 11] = 4.0 * l2 * c
+    # x-z plane: w1 (2), ry1 (4), w2 (8), ry2 (10)
+    ml[2 * 12 + 2] = 156.0 * c
+    ml[2 * 12 + 4] = -22.0 * l * c
+    ml[2 * 12 + 8] = 54.0 * c
+    ml[2 * 12 + 10] = 13.0 * l * c
+    ml[4 * 12 + 4] = 4.0 * l2 * c
+    ml[4 * 12 + 8] = -13.0 * l * c
+    ml[4 * 12 + 10] = -3.0 * l2 * c
+    ml[8 * 12 + 8] = 156.0 * c
+    ml[8 * 12 + 10] = 22.0 * l * c
+    ml[10 * 12 + 10] = 4.0 * l2 * c
+    for i in 0 to 12 {
+        for j in 0 to i {
+            ml[i * 12 + j] = ml[j * 12 + i]
+        }
+    }
+}
+
+# Local geometric stiffness for axial force n (tension positive), Euler-Bernoulli consistent form.
+export function struct_frame_kglocal(m: StructModel, e: i32, n: f64, kg: ptr<f64>) -> void {
+    for i in 0 to 144 {
+        kg[i] = 0.0
+    }
+    let l: f64 = m.ep[16 * e + 13]
+    let l2: f64 = l * l
+    if m.et[e] == 2 {
+        let c: f64 = n / l
+        for d in 1 to 3 {
+            kg[d * 12 + d] = c
+            kg[(6 + d) * 12 + 6 + d] = c
+            kg[d * 12 + 6 + d] = -c
+            kg[(6 + d) * 12 + d] = -c
+        }
+        return
+    }
+    let c: f64 = n / (30.0 * l)
+    kg[1 * 12 + 1] = 36.0 * c
+    kg[1 * 12 + 5] = 3.0 * l * c
+    kg[1 * 12 + 7] = -36.0 * c
+    kg[1 * 12 + 11] = 3.0 * l * c
+    kg[5 * 12 + 5] = 4.0 * l2 * c
+    kg[5 * 12 + 7] = -3.0 * l * c
+    kg[5 * 12 + 11] = -1.0 * l2 * c
+    kg[7 * 12 + 7] = 36.0 * c
+    kg[7 * 12 + 11] = -3.0 * l * c
+    kg[11 * 12 + 11] = 4.0 * l2 * c
+    kg[2 * 12 + 2] = 36.0 * c
+    kg[2 * 12 + 4] = -3.0 * l * c
+    kg[2 * 12 + 8] = -36.0 * c
+    kg[2 * 12 + 10] = -3.0 * l * c
+    kg[4 * 12 + 4] = 4.0 * l2 * c
+    kg[4 * 12 + 8] = 3.0 * l * c
+    kg[4 * 12 + 10] = -1.0 * l2 * c
+    kg[8 * 12 + 8] = 36.0 * c
+    kg[8 * 12 + 10] = 3.0 * l * c
+    kg[10 * 12 + 10] = 4.0 * l2 * c
+    for i in 0 to 12 {
+        for j in 0 to i {
+            kg[i * 12 + j] = kg[j * 12 + i]
+        }
+    }
+}
+
+# Rotate a local 12 x 12 matrix to global axes: out = T^T kl T with T = blockdiag(R,R,R,R).
+function struct_rotate(m: StructModel, e: i32, kl: ptr<f64>, out: ptr<f64>) -> void {
+    for bi in 0 to 4 {
+        for bj in 0 to 4 {
+            for a in 0 to 3 {
+                for b in 0 to 3 {
+                    let mut s: f64 = 0.0
+                    for c in 0 to 3 {
+                        for d in 0 to 3 {
+                            s = s + m.er[9 * e + 3 * c + a] * kl[(3 * bi + c) * 12 + 3 * bj + d] * m.er[9 * e + 3 * d + b]
+                        }
+                    }
+                    out[(3 * bi + a) * 12 + 3 * bj + b] = s
+                }
+            }
+        }
+    }
+}
+
+# Global displacements of the element dofs into ug[0..11].
+function struct_elem_u(m: StructModel, e: i32, ug: ptr<f64>) -> void {
+    let i: i32 = m.en[2 * e]
+    let j: i32 = m.en[2 * e + 1]
+    for d in 0 to 6 {
+        ug[d] = m.u[6 * i + d]
+        ug[6 + d] = m.u[6 * j + d]
+    }
+}
+
+# Local end forces (12 values, local axes) of element e for the current displacement field,
+# including the fixed-end correction of any uniform load.
+export function struct_elem_forces(m: StructModel, e: i32, out: ptr<f64>) -> void {
+    let kl: ptr<f64> = struct_f64s(144)
+    struct_frame_klocal(m, e, kl)
+    let ug: ptr<f64> = struct_f64s(12)
+    struct_elem_u(m, e, ug)
+    let ul: ptr<f64> = struct_f64s(12)
+    for bi in 0 to 4 {
+        for a in 0 to 3 {
+            let mut s: f64 = 0.0
+            for c in 0 to 3 {
+                s = s + m.er[9 * e + 3 * a + c] * ug[3 * bi + c]
+            }
+            ul[3 * bi + a] = s
+        }
+    }
+    for i in 0 to 12 {
+        let mut s: f64 = 0.0
+        for j in 0 to 12 {
+            s = s + kl[i * 12 + j] * ul[j]
+        }
+        out[i] = s - m.fe[12 * e + i]
+    }
+}
+
+# Uniform transverse load on element e: qy along local y and qz along local z (N/m). Adds the
+# equivalent nodal loads to the model and records the fixed-end forces for recovery.
+export function struct_udl(m: StructModel, e: i32, qy: f64, qz: f64) -> void {
+    let l: f64 = m.ep[16 * e + 13]
+    let fl: ptr<f64> = struct_f64s(12)
+    fl[1] = qy * l / 2.0
+    fl[2] = qz * l / 2.0
+    fl[4] = -qz * l * l / 12.0
+    fl[5] = qy * l * l / 12.0
+    fl[7] = qy * l / 2.0
+    fl[8] = qz * l / 2.0
+    fl[10] = qz * l * l / 12.0
+    fl[11] = -qy * l * l / 12.0
+    for i in 0 to 12 {
+        m.fe[12 * e + i] = m.fe[12 * e + i] + fl[i]
+    }
+    let i: i32 = m.en[2 * e]
+    let j: i32 = m.en[2 * e + 1]
+    for bi in 0 to 4 {
+        for a in 0 to 3 {
+            let mut s: f64 = 0.0
+            for c in 0 to 3 {
+                s = s + m.er[9 * e + 3 * c + a] * fl[3 * bi + c]
+            }
+            let mut node: i32 = i
+            let mut dd: i32 = 3 * bi + a
+            if bi >= 2 {
+                node = j
+                dd = 3 * (bi - 2) + a
+            }
+            m.f[6 * node + dd] = m.f[6 * node + dd] + s
+        }
+    }
+}
+
+# ---- Degree of freedom numbering and assembly -------------------------------------------------
+
+# Reverse Cuthill-McKee ordering of the nodes. Fills m.perm (perm[k] = node id at position k).
+function struct_rcm(m: StructModel) -> void {
+    let n: i32 = m.cnt[0]
+    let deg: ptr<i32> = struct_i32s(n)
+    let mut maxdeg: i32 = 0
+    let pairs: i32 = m.cnt[1] + m.cnt[2]
+    let pa: ptr<i32> = struct_i32s(pairs)
+    let pb: ptr<i32> = struct_i32s(pairs)
+    let mut np: i32 = 0
+    for e in 0 to m.cnt[1] {
+        pa[np] = m.en[2 * e]
+        pb[np] = m.en[2 * e + 1]
+        np = np + 1
+    }
+    for s in 0 to m.cnt[2] {
+        if m.sn[4 * s + 2] >= 0 {
+            pa[np] = m.sn[4 * s]
+            pb[np] = m.sn[4 * s + 2]
+            np = np + 1
+        }
+    }
+    for p in 0 to np {
+        deg[pa[p]] = deg[pa[p]] + 1
+        deg[pb[p]] = deg[pb[p]] + 1
+    }
+    let off: ptr<i32> = struct_i32s(n + 1)
+    for i in 0 to n {
+        off[i + 1] = off[i] + deg[i]
+    }
+    let fill: ptr<i32> = struct_i32s(n)
+    let adj: ptr<i32> = struct_i32s(off[n])
+    for p in 0 to np {
+        adj[off[pa[p]] + fill[pa[p]]] = pb[p]
+        fill[pa[p]] = fill[pa[p]] + 1
+        adj[off[pb[p]] + fill[pb[p]]] = pa[p]
+        fill[pb[p]] = fill[pb[p]] + 1
+    }
+    let seen: ptr<i32> = struct_i32s(n)
+    let order: ptr<i32> = struct_i32s(n)
+    let mut cnt: i32 = 0
+    for pass in 0 to n {
+        # start a new component at the unseen node of least degree
+        let mut start: i32 = -1
+        for i in 0 to n {
+            if seen[i] == 0 {
+                if start < 0 or deg[i] < deg[start] {
+                    start = i
+                }
+            }
+        }
+        if start < 0 {
+            break
+        }
+        seen[start] = 1
+        order[cnt] = start
+        let mut head: i32 = cnt
+        cnt = cnt + 1
+        while head < cnt {
+            let v: i32 = order[head]
+            head = head + 1
+            # neighbours sorted by degree (insertion sort on a small list)
+            let mut tmp: ptr<i32> = struct_i32s(deg[v] + 1)
+            let mut c: i32 = 0
+            for t in off[v] to off[v + 1] {
+                let w: i32 = adj[t]
+                if seen[w] == 0 {
+                    seen[w] = 1
+                    let mut k: i32 = c
+                    while k > 0 and deg[tmp[k - 1]] > deg[w] {
+                        tmp[k] = tmp[k - 1]
+                        k = k - 1
+                    }
+                    tmp[k] = w
+                    c = c + 1
+                }
+            }
+            for t in 0 to c {
+                order[cnt] = tmp[t]
+                cnt = cnt + 1
+            }
+        }
+        if cnt >= n {
+            break
+        }
+    }
+    for k in 0 to n {
+        m.perm[k] = order[n - 1 - k]
+    }
+}
+
+# Build the free dof map and the half bandwidth. A dof is free when it is not fixed and some
+# element or spring stiffens it. Returns the number of free dofs.
+export function struct_setup(m: StructModel) -> i32 {
+    let n: i32 = m.cnt[0]
+    struct_rcm(m)
+    let mut nf: i32 = 0
+    for k in 0 to n {
+        let node: i32 = m.perm[k]
+        for d in 0 to 6 {
+            if m.fix[6 * node + d] == 0 and m.touch[6 * node + d] == 1 {
+                m.dmap[6 * node + d] = nf
+                nf = nf + 1
+            } else {
+                m.dmap[6 * node + d] = -1
+            }
+        }
+    }
+    m.cnt[3] = nf
+    let mut bw: i32 = 0
+    for e in 0 to m.cnt[1] {
+        let i: i32 = m.en[2 * e]
+        let j: i32 = m.en[2 * e + 1]
+        for a in 0 to 6 {
+            for b in 0 to 6 {
+                let ia: i32 = m.dmap[6 * i + a]
+                let jb: i32 = m.dmap[6 * j + b]
+                if ia >= 0 and jb >= 0 {
+                    let d: i32 = if ia > jb { ia - jb } else { jb - ia }
+                    if d > bw {
+                        bw = d
+                    }
+                }
+            }
+        }
+        for a in 0 to 6 {
+            for b in 0 to 6 {
+                let ia: i32 = m.dmap[6 * i + a]
+                let jb: i32 = m.dmap[6 * i + b]
+                if ia >= 0 and jb >= 0 {
+                    let d: i32 = if ia > jb { ia - jb } else { jb - ia }
+                    if d > bw {
+                        bw = d
+                    }
+                }
+                let ja: i32 = m.dmap[6 * j + a]
+                let jc: i32 = m.dmap[6 * j + b]
+                if ja >= 0 and jc >= 0 {
+                    let d2: i32 = if ja > jc { ja - jc } else { jc - ja }
+                    if d2 > bw {
+                        bw = d2
+                    }
+                }
+            }
+        }
+    }
+    for s in 0 to m.cnt[2] {
+        if m.sn[4 * s + 2] >= 0 {
+            let ia: i32 = m.dmap[6 * m.sn[4 * s] + m.sn[4 * s + 1]]
+            let jb: i32 = m.dmap[6 * m.sn[4 * s + 2] + m.sn[4 * s + 3]]
+            if ia >= 0 and jb >= 0 {
+                let d: i32 = if ia > jb { ia - jb } else { jb - ia }
+                if d > bw {
+                    bw = d
+                }
+            }
+        }
+    }
+    m.cnt[4] = bw
+    return nf
+}
+
+# Assemble a global matrix. which: 0 stiffness K, 1 consistent mass M, 2 geometric stiffness KG
+# for the element axial forces nax (tension positive, one per element).
+export function struct_assemble(m: StructModel, which: i32, nax: ptr<f64>) -> StructBand {
+    let b: StructBand = struct_band_new(m.cnt[3], m.cnt[4])
+    let kl: ptr<f64> = struct_f64s(144)
+    let kg: ptr<f64> = struct_f64s(144)
+    for e in 0 to m.cnt[1] {
+        if which == 0 {
+            struct_frame_klocal(m, e, kl)
+        } else {
+            if which == 1 {
+                struct_frame_mlocal(m, e, kl)
+            } else {
+                struct_frame_kglocal(m, e, nax[e], kl)
+            }
+        }
+        struct_rotate(m, e, kl, kg)
+        let i: i32 = m.en[2 * e]
+        let j: i32 = m.en[2 * e + 1]
+        for r in 0 to 12 {
+            let mut nr: i32 = i
+            let mut dr: i32 = r
+            if r >= 6 {
+                nr = j
+                dr = r - 6
+            }
+            let gr: i32 = m.dmap[6 * nr + dr]
+            if gr >= 0 {
+                for c in 0 to 12 {
+                    let mut nc: i32 = i
+                    let mut dc: i32 = c
+                    if c >= 6 {
+                        nc = j
+                        dc = c - 6
+                    }
+                    let gc: i32 = m.dmap[6 * nc + dc]
+                    if gc >= 0 and gc <= gr {
+                        struct_band_add(b, gr, gc, kg[r * 12 + c])
+                    }
+                }
+            }
+        }
+    }
+    if which == 1 {
+        for node in 0 to m.cnt[0] {
+            for d in 0 to 3 {
+                let g: i32 = m.dmap[6 * node + d]
+                if g >= 0 {
+                    struct_band_add(b, g, g, m.nm[node])
+                }
+            }
+        }
+    }
+    if which == 0 {
+        for s in 0 to m.cnt[2] {
+            let ia: i32 = m.dmap[6 * m.sn[4 * s] + m.sn[4 * s + 1]]
+            let mut jb: i32 = -1
+            if m.sn[4 * s + 2] >= 0 {
+                jb = m.dmap[6 * m.sn[4 * s + 2] + m.sn[4 * s + 3]]
+            }
+            let k: f64 = m.sk[s]
+            if ia >= 0 {
+                struct_band_add(b, ia, ia, k)
+            }
+            if jb >= 0 {
+                struct_band_add(b, jb, jb, k)
+            }
+            if ia >= 0 and jb >= 0 {
+                if ia > jb {
+                    struct_band_add(b, ia, jb, -k)
+                } else {
+                    struct_band_add(b, jb, ia, -k)
+                }
+            }
+        }
+    }
+    return b
+}
+
+# Static solution for the loads in m.f. Fills m.u. Returns 0 on success.
+export function struct_solve_static(m: StructModel) -> i32 {
+    let nf: i32 = struct_setup(m)
+    let k: StructBand = struct_assemble(m, 0, m.xyz)
+    let st: i32 = struct_band_chol(k)
+    if st != 0 {
+        return st
+    }
+    let x: ptr<f64> = struct_f64s(nf)
+    for node in 0 to m.cnt[0] {
+        for d in 0 to 6 {
+            let g: i32 = m.dmap[6 * node + d]
+            if g >= 0 {
+                x[g] = m.f[6 * node + d]
+            }
+        }
+    }
+    struct_band_solve(k, x)
+    for node in 0 to m.cnt[0] {
+        for d in 0 to 6 {
+            let g: i32 = m.dmap[6 * node + d]
+            m.u[6 * node + d] = if g >= 0 { x[g] } else { 0.0 }
+        }
+    }
+    return 0
+}
+
+# Axial forces of all elements from the current solution (tension positive).
+export function struct_axial_forces(m: StructModel, out: ptr<f64>) -> void {
+    let f: ptr<f64> = struct_f64s(12)
+    for e in 0 to m.cnt[1] {
+        struct_elem_forces(m, e, f)
+        out[e] = -f[0]
+    }
+}
+
+# Natural frequencies in Hz of the lowest nev modes (consistent mass). Returns the iteration count,
+# or -1 when the subspace iteration did not converge. phi (nev x nfree, free dof order) may be
+# a null pointer replacement: pass a buffer of nev * nfree doubles.
+export function struct_modes(m: StructModel, nev: i32, hz: ptr<f64>, phi: ptr<f64>) -> i32 {
+    let nf: i32 = struct_setup(m)
+    let k: StructBand = struct_assemble(m, 0, m.xyz)
+    let mm: StructBand = struct_assemble(m, 1, m.xyz)
+    let lam: ptr<f64> = struct_f64s(nev)
+    let it: i32 = struct_eig_subspace(k, mm, nev, lam, phi, 80)
+    for i in 0 to nev {
+        hz[i] = sqrt(struct_abs(lam[i])) / 6.283185307179586
+    }
+    return it
+}
+
+# Buckling load factors: smallest nev values lambda with (K - lambda KG(N)) x = 0 where N are the
+# axial forces nax of the reference load case (tension positive). A compressive reference force
+# gives positive lambda, and the critical load is lambda times the reference load.
+export function struct_buckling(m: StructModel, nax: ptr<f64>, nev: i32, lam: ptr<f64>, phi: ptr<f64>) -> i32 {
+    let nf: i32 = struct_setup(m)
+    let k: StructBand = struct_assemble(m, 0, m.xyz)
+    # KG for compression: use -N so that the matrix is positive for compressive members
+    let neg: ptr<f64> = struct_f64s(m.cnt[1])
+    for e in 0 to m.cnt[1] {
+        neg[e] = -nax[e]
+    }
+    let g: StructBand = struct_assemble(m, 2, neg)
+    # K x = lambda (-KG(N_tension)) x ; with the tension matrix built from -N this is KG(-N)
+    # which equals minus KG(N): the sign is folded in below.
+    let it: i32 = struct_eig_subspace(k, g, nev, lam, phi, 120)
+    return it
+}
+
+# Support reactions: fills out[6 * node + dof] with the reaction at every fixed dof (zero elsewhere).
+export function struct_reactions(m: StructModel, out: ptr<f64>) -> void {
+    let kl: ptr<f64> = struct_f64s(144)
+    let kg: ptr<f64> = struct_f64s(144)
+    let ug: ptr<f64> = struct_f64s(12)
+    let fl: ptr<f64> = struct_f64s(12)
+    let fgl: ptr<f64> = struct_f64s(12)
+    for i in 0 to (6 * m.cnt[0]) {
+        out[i] = 0.0
+    }
+    for e in 0 to m.cnt[1] {
+        struct_elem_forces(m, e, fl)
+        # global forces = T^T f_local
+        for bi in 0 to 4 {
+            for a in 0 to 3 {
+                let mut s: f64 = 0.0
+                for c in 0 to 3 {
+                    s = s + m.er[9 * e + 3 * c + a] * fl[3 * bi + c]
+                }
+                fgl[3 * bi + a] = s
+            }
+        }
+        let i: i32 = m.en[2 * e]
+        let j: i32 = m.en[2 * e + 1]
+        for d in 0 to 6 {
+            out[6 * i + d] = out[6 * i + d] + fgl[d]
+            out[6 * j + d] = out[6 * j + d] + fgl[6 + d]
+        }
+    }
+    for s in 0 to m.cnt[2] {
+        let na: i32 = m.sn[4 * s]
+        let da: i32 = m.sn[4 * s + 1]
+        let nb: i32 = m.sn[4 * s + 2]
+        let db: i32 = m.sn[4 * s + 3]
+        let ua: f64 = m.u[6 * na + da]
+        let mut ub: f64 = 0.0
+        if nb >= 0 {
+            ub = m.u[6 * nb + db]
+        }
+        let f: f64 = m.sk[s] * (ua - ub)
+        out[6 * na + da] = out[6 * na + da] + f
+        if nb >= 0 {
+            out[6 * nb + db] = out[6 * nb + db] - f
+        }
+    }
+    for node in 0 to m.cnt[0] {
+        for d in 0 to 6 {
+            if m.fix[6 * node + d] == 1 {
+                out[6 * node + d] = out[6 * node + d] - m.f[6 * node + d]
+            } else {
+                out[6 * node + d] = 0.0
+            }
+        }
+    }
+}
+
+# Free-free modes of an unsupported structure (all six rigid body modes present). The matrix K is
+# singular, so the problem is shifted: (K + sigma M) x = (lambda + sigma) M x with sigma = 1e3
+# rad^2/s^2, which has the same eigenvectors. Returns the lowest nev elastic frequencies in Hz
+# (the six rigid body modes, which come out near zero, are skipped by value: modes with
+# lambda below 100 rad^2/s^2, that is below 1.6 Hz). hz needs nev slots; phi is unused and kept for symmetry with struct_modes. Returns the iteration count
+# or -1.
+export function struct_modes_free(m: StructModel, nev: i32, hz: ptr<f64>, phi: ptr<f64>) -> i32 {
+    let nf: i32 = struct_setup(m)
+    let k: StructBand = struct_assemble(m, 0, m.xyz)
+    let mm: StructBand = struct_assemble(m, 1, m.xyz)
+    let sigma: f64 = 1.0e3
+    for i in 0 to (k.n * (k.bw + 1)) {
+        k.a[i] = k.a[i] + sigma * mm.a[i]
+    }
+    let nt: i32 = nev + 6
+    let lam: ptr<f64> = struct_f64s(nt)
+    let pv: ptr<f64> = struct_f64s(nt * nf)
+    let it: i32 = struct_eig_subspace(k, mm, nt, lam, pv, 120)
+    let mut c: i32 = 0
+    for i in 0 to nt {
+        let l: f64 = lam[i] - sigma
+        let f: f64 = sqrt(struct_abs(l)) / 6.283185307179586
+        if l > 100.0 and c < nev {
+            hz[c] = f
+            c = c + 1
+        }
+    }
+    return it
+}

@@ -1,0 +1,94 @@
+import physics.testkit { tk_check, tk_near, tk_finish }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_length, vec3_sub, vec3_normalize }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle }
+import physics.math.transform { Transform, transform }
+import physics.shapes { Shape, shape_sphere, shape_box, shape_capsule, shape_plane, shape_heightfield, hf_set, hf_finalize }
+import physics.raycast { RayHit, ray_shape }
+import physics.world { World, WorldRayHit, world_new, world_add_static, world_raycast }
+
+function at(x: f64, y: f64, z: f64) -> Transform {
+    return transform(vec3(x, y, z), quat_identity())
+}
+
+function nrm(x: f64, y: f64, z: f64) -> Vec3 {
+    return vec3_normalize(vec3(x, y, z))
+}
+
+function main() -> i32 {
+    let pi: f64 = 3.14159265358979323846
+    let tol: f64 = 1e-12
+    let o: Vec3 = vec3_zero()
+
+    # Sphere.
+    let s: RayHit = ray_shape(o, vec3(0.0, 0.0, 1.0), 100.0, shape_sphere(1.0), at(0.0, 0.0, 5.0))
+    tk_check("sphere hit", s.hit)
+    tk_near("sphere distance", s.t, 4.0, tol)
+    tk_near("sphere normal z", s.normal.z, -1.0, tol)
+    tk_check("sphere miss", !ray_shape(vec3(0.0, 1.5, 0.0), vec3(0.0, 0.0, 1.0), 100.0, shape_sphere(1.0), at(0.0, 0.0, 5.0)).hit)
+    tk_check("sphere behind", !ray_shape(o, vec3(0.0, 0.0, -1.0), 100.0, shape_sphere(1.0), at(0.0, 0.0, 5.0)).hit)
+    tk_check("sphere too far", !ray_shape(o, vec3(0.0, 0.0, 1.0), 3.0, shape_sphere(1.0), at(0.0, 0.0, 5.0)).hit)
+    let tang: RayHit = ray_shape(vec3(0.0, 0.6, 0.0), vec3(0.0, 0.0, 1.0), 100.0, shape_sphere(1.0), at(0.0, 0.0, 5.0))
+    tk_near("sphere off-centre", tang.t, 5.0 - sqrt(1.0 - 0.36), tol)
+
+    # Axis-aligned box, half extents (1, 2, 3).
+    let b: Shape = shape_box(1.0, 2.0, 3.0)
+    let b1: RayHit = ray_shape(vec3(-5.0, 0.5, 0.0), vec3(1.0, 0.0, 0.0), 100.0, b, at(0.0, 0.0, 0.0))
+    tk_near("box side distance", b1.t, 4.0, tol)
+    tk_near("box side normal x", b1.normal.x, -1.0, tol)
+    let b2: RayHit = ray_shape(vec3(0.3, 10.0, 0.2), vec3(0.0, -1.0, 0.0), 100.0, b, at(0.0, 0.0, 0.0))
+    tk_near("box top distance", b2.t, 8.0, tol)
+    tk_near("box top normal y", b2.normal.y, 1.0, tol)
+    tk_check("box miss", !ray_shape(vec3(-5.0, 2.5, 0.0), vec3(1.0, 0.0, 0.0), 100.0, b, at(0.0, 0.0, 0.0)).hit)
+    # Box turned 90 degrees about z: the long y extent now lies along x.
+    let br: RayHit = ray_shape(vec3(-5.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), 100.0, b, transform(vec3_zero(), quat_from_axis_angle(vec3(0.0, 0.0, 1.0), pi / 2.0)))
+    tk_near("rotated box distance", br.t, 3.0, 1e-9)
+    tk_near("rotated box normal", br.normal.x, -1.0, 1e-9)
+    # Oblique ray at a box: from (-3,-3,0) along (1,1,0)/sqrt2 hits the face x=-1 at (-1,-1,0).
+    let bo: RayHit = ray_shape(vec3(-3.0, -3.0, 0.0), nrm(1.0, 1.0, 0.0), 100.0, b, at(0.0, 0.0, 0.0))
+    tk_near("oblique box distance", bo.t, 2.0 * sqrt(2.0), 1e-12)
+
+    # Capsule: radius 0.5, half height 1, axis y.
+    let c: Shape = shape_capsule(0.5, 1.0)
+    let c1: RayHit = ray_shape(vec3(-3.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), 100.0, c, at(0.0, 0.0, 0.0))
+    tk_near("capsule side", c1.t, 2.5, tol)
+    let c2: RayHit = ray_shape(vec3(-3.0, 1.2, 0.0), vec3(1.0, 0.0, 0.0), 100.0, c, at(0.0, 0.0, 0.0))
+    tk_near("capsule cap", c2.t, 3.0 - sqrt(0.25 - 0.04), tol)
+    let c3: RayHit = ray_shape(vec3(0.0, 5.0, 0.0), vec3(0.0, -1.0, 0.0), 100.0, c, at(0.0, 0.0, 0.0))
+    tk_near("capsule top", c3.t, 3.5, tol)
+    tk_check("capsule miss", !ray_shape(vec3(-3.0, 0.0, 0.7), vec3(1.0, 0.0, 0.0), 100.0, c, at(0.0, 0.0, 0.0)).hit)
+
+    # Plane y = 0.
+    let pl: Shape = shape_plane(vec3(0.0, 1.0, 0.0), 0.0)
+    tk_near("plane straight down", ray_shape(vec3(0.0, 3.0, 0.0), vec3(0.0, -1.0, 0.0), 100.0, pl, at(0.0, 0.0, 0.0)).t, 3.0, tol)
+    tk_near("plane slanted", ray_shape(vec3(0.0, 3.0, 0.0), nrm(1.0, -1.0, 0.0), 100.0, pl, at(0.0, 0.0, 0.0)).t, 3.0 * sqrt(2.0), tol)
+    tk_check("plane facing away", !ray_shape(vec3(0.0, 3.0, 0.0), vec3(0.0, 1.0, 0.0), 100.0, pl, at(0.0, 0.0, 0.0)).hit)
+    tk_check("plane from below", !ray_shape(vec3(0.0, -3.0, 0.0), vec3(0.0, -1.0, 0.0), 100.0, pl, at(0.0, 0.0, 0.0)).hit)
+    tk_near("plane moved up", ray_shape(vec3(0.0, 3.0, 0.0), vec3(0.0, -1.0, 0.0), 100.0, pl, at(0.0, 1.0, 0.0)).t, 2.0, tol)
+
+    # Heightfield h = 0.5 x on a 9 x 9 grid with 1 m cells from -4.
+    let hf: Shape = shape_heightfield(9, 9, 1.0, -4.0, -4.0)
+    for iz in 0 to 9 {
+        for ix in 0 to 9 {
+            hf_set(hf, ix, iz, 0.5 * (-4.0 + (ix as f64)))
+        }
+    }
+    let hff: Shape = hf_finalize(hf)
+    let h1: RayHit = ray_shape(vec3(1.0, 3.0, 0.0), vec3(0.0, -1.0, 0.0), 100.0, hff, at(0.0, 0.0, 0.0))
+    tk_near("heightfield distance", h1.t, 2.5, 1e-8)
+    let nh: Vec3 = nrm(-0.5, 1.0, 0.0)
+    tk_near("heightfield normal x", h1.normal.x, nh.x, 1e-9)
+    tk_near("heightfield normal y", h1.normal.y, nh.y, 1e-9)
+    tk_check("heightfield beyond the grid", !ray_shape(vec3(20.0, 3.0, 0.0), vec3(0.0, -1.0, 0.0), 100.0, hff, at(0.0, 0.0, 0.0)).hit)
+
+    # World: nearest hit wins, and the ignored body is skipped.
+    let mut w: World = world_new(8, 1)
+    let far: i32 = world_add_static(&w, shape_sphere(1.0), vec3(0.0, 0.0, 10.0), quat_identity())
+    let near: i32 = world_add_static(&w, shape_box(1.0, 1.0, 1.0), vec3(0.0, 0.0, 4.0), quat_identity())
+    let hit: WorldRayHit = world_raycast(&w, o, vec3(0.0, 0.0, 1.0), 100.0, -1)
+    tk_check("world ray picks the nearer body", hit.hit and hit.body == near)
+    tk_near("world ray distance", hit.t, 3.0, tol)
+    let hit2: WorldRayHit = world_raycast(&w, o, vec3(0.0, 0.0, 1.0), 100.0, near)
+    tk_check("ignored body is skipped", hit2.hit and hit2.body == far)
+    tk_near("distance to the farther body", hit2.t, 9.0, tol)
+    return tk_finish()
+}

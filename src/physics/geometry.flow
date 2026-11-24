@@ -1,0 +1,105 @@
+# @module physics.geometry
+# Closest-point queries shared by the narrow phase and the ray casts.
+
+import physics.math.scalar { clampf, absf, minf, maxf }
+import physics.math.vec3 { Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_madd, vec3_length2 }
+
+# Parameter t in [0, 1] of the point on segment a-b closest to p.
+export function segment_closest_t(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let ab: Vec3 = vec3_sub(b, a)
+    let d2: f64 = vec3_dot(ab, ab)
+    if d2 < 1.0e-300 {
+        return 0.0
+    }
+    return clampf(vec3_dot(vec3_sub(p, a), ab) / d2, 0.0, 1.0)
+}
+
+export struct SegPair {
+    s: f64,
+    t: f64
+}
+
+# Parameters (s on p1-q1, t on p2-q2), both in [0, 1], of the closest points
+# of two segments. Follows Ericson, Real-Time Collision Detection, 5.1.9.
+export function segment_segment_closest(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> SegPair {
+    let d1: Vec3 = vec3_sub(q1, p1)
+    let d2: Vec3 = vec3_sub(q2, p2)
+    let r: Vec3 = vec3_sub(p1, p2)
+    let a: f64 = vec3_dot(d1, d1)
+    let e: f64 = vec3_dot(d2, d2)
+    let f: f64 = vec3_dot(d2, r)
+    let eps: f64 = 1.0e-14
+    if a <= eps and e <= eps {
+        return SegPair { s: 0.0, t: 0.0 }
+    }
+    if a <= eps {
+        return SegPair { s: 0.0, t: clampf(f / e, 0.0, 1.0) }
+    }
+    let c: f64 = vec3_dot(d1, r)
+    if e <= eps {
+        return SegPair { s: clampf(-c / a, 0.0, 1.0), t: 0.0 }
+    }
+    let b: f64 = vec3_dot(d1, d2)
+    let denom: f64 = a * e - b * b
+    let mut s: f64 = 0.0
+    if denom > 1.0e-12 * a * e {
+        s = clampf((b * f - c * e) / denom, 0.0, 1.0)
+    }
+    let mut t: f64 = (b * s + f) / e
+    if t < 0.0 {
+        t = 0.0
+        s = clampf(-c / a, 0.0, 1.0)
+    } else {
+        if t > 1.0 {
+            t = 1.0
+            s = clampf((b - c) / a, 0.0, 1.0)
+        }
+    }
+    return SegPair { s: s, t: t }
+}
+
+# Closest point on triangle abc to p. Ericson 5.1.5.
+export function triangle_closest_point(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab: Vec3 = vec3_sub(b, a)
+    let ac: Vec3 = vec3_sub(c, a)
+    let ap: Vec3 = vec3_sub(p, a)
+    let d1: f64 = vec3_dot(ab, ap)
+    let d2: f64 = vec3_dot(ac, ap)
+    if d1 <= 0.0 and d2 <= 0.0 {
+        return a
+    }
+    let bp: Vec3 = vec3_sub(p, b)
+    let d3: f64 = vec3_dot(ab, bp)
+    let d4: f64 = vec3_dot(ac, bp)
+    if d3 >= 0.0 and d4 <= d3 {
+        return b
+    }
+    let vc: f64 = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0 {
+        return vec3_madd(a, ab, d1 / (d1 - d3))
+    }
+    let cp: Vec3 = vec3_sub(p, c)
+    let d5: f64 = vec3_dot(ab, cp)
+    let d6: f64 = vec3_dot(ac, cp)
+    if d6 >= 0.0 and d5 <= d6 {
+        return c
+    }
+    let vb: f64 = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0 {
+        return vec3_madd(a, ac, d2 / (d2 - d6))
+    }
+    let va: f64 = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0 {
+        let w: f64 = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return vec3_madd(b, vec3_sub(c, b), w)
+    }
+    let denom: f64 = 1.0 / (va + vb + vc)
+    let v: f64 = vb * denom
+    let w: f64 = vc * denom
+    return vec3_add(a, vec3_add(vec3_scale(ab, v), vec3_scale(ac, w)))
+}
+
+# Closest point of the box [-h, h] to a point given in box coordinates.
+export function box_clamp(p: Vec3, h: Vec3) -> Vec3 {
+    return vec3(clampf(p.x, -h.x, h.x), clampf(p.y, -h.y, h.y), clampf(p.z, -h.z, h.z))
+}

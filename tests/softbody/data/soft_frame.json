@@ -1,0 +1,29 @@
+{
+  "name": "test frame",
+  "slots": [["type", "default", "description"], ["roof", "", "Roof panel"]],
+  "nodes": [
+    {"nodeWeight": 2.0, "frictionCoef": 0.9, "radius": 0.03},
+    ["a", 0.0, 0.0, 0.0],
+    ["b", 1.0, 0.0, 0.0],
+    {"fixed": true},
+    ["c", 0.0, 1.0, 0.0],
+    {"fixed": false, "nodeWeight": 1.5},
+    ["d", 1.0, 1.0, 0.5e0]
+  ],
+  "beams": [
+    {"beamSpring": 50000, "beamDamp": 12.5, "beamDeform": 400, "beamDeformCompression": 250, "beamHardening": 0.1, "beamStrength": 3000},
+    ["a", "b"], ["b", "d"],
+    {"beamType": "ANISOTROPIC", "beamSpringCompression": 20000},
+    ["a", "c"],
+    {"beamType": "BOUNDED", "beamLimitLo": 0.9, "beamLimitHi": 1.1},
+    ["c", "d"],
+    {"beamType": "SUPPORT"},
+    ["a", "d"]
+  ],
+  "triangles": [
+    {"collide": true, "aero": false},
+    ["a", "b", "d"],
+    {"collide": false, "aero": true},
+    ["a", "d", "c"]
+  ]
+}

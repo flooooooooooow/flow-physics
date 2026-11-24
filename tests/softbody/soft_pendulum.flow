@@ -1,0 +1,94 @@
+# Large-angle pendulum against the exact period.
+#
+# A point mass on a stiff beam swings from a fixed pivot. The exact period of a pendulum of
+# length L released from rest at angle a is T = 4 sqrt(L / g) K(sin(a / 2)), with K the complete
+# elliptic integral of the first kind (Abramowitz and Stegun, 1964, 17.3.11). K is evaluated
+# with the arithmetic-geometric mean. The beam stretches by m g / k under load, so the effective
+# length used for the reference is L + m g / k at the mean tension. The test measures the time
+# between two upward zero crossings of the horizontal position and passes when the period is
+# within 0.05 percent.
+
+import softbody.sbworld { sbInit, sbAddNode, sbAddBeam, sbFinalize, sbStep, sbPosX, sbPosY, sbSetNodeFlag, sbSetNodePosition, sbStartLeapfrog, sbSetGravity, sbSetStep, sbKineticEnergy, sbGravityEnergy, sbElasticEnergy }
+
+extern {
+    function sqrt(x: f64) -> f64
+    function sin(x: f64) -> f64
+    function cos(x: f64) -> f64
+    function printf(fmt: string, ...) -> i32
+}
+
+function ellipticK(k: f64) -> f64 {
+    let mut a: f64 = 1.0
+    let mut b: f64 = sqrt(1.0 - k * k)
+    for i in 0 to 30 {
+        let an: f64 = 0.5 * (a + b)
+        b = sqrt(a * b)
+        a = an
+    }
+    return 3.141592653589793 / (2.0 * a)
+}
+
+function main() -> i32 {
+    let len: f64 = 1.0
+    let m: f64 = 1.0
+    let k: f64 = 2.0e5
+    let g: f64 = 9.81
+    let a0: f64 = 1.0471975511965976
+    sbInit(4, 4, 4, 1)
+    sbSetGravity(0.0, 0.0 - g, 0.0)
+    sbSetStep(0.0005)
+    let p: i32 = sbAddNode(0.0, 0.0, 0.0, 1.0)
+    sbSetNodeFlag(p, 1)
+    let b: i32 = sbAddNode(len * sin(a0), 0.0 - len * cos(a0), 0.0, m)
+    let br: i32 = sbAddBeam(p, b, k, 0.0)
+    sbFinalize()
+    sbStartLeapfrog()
+    let e0: f64 = sbKineticEnergy() + sbGravityEnergy() + sbElasticEnergy()
+    # mean tension is about m g cos(angle) plus the centripetal term, use m g as the estimate
+    let leff: f64 = len + m * g / k
+    let tRef: f64 = 4.0 * sqrt(leff / g) * ellipticK(sin(a0 / 2.0))
+    let mut prevX: f64 = sbPosX()[b]
+    let mut tCross: f64 = 0.0
+    let mut firstCross: f64 = -1.0
+    let mut period: f64 = 0.0
+    let mut emax: f64 = 0.0
+    let mut t: f64 = 0.0
+    for s in 0 to 12000 {
+        sbStep()
+        t = t + 0.0005
+        let x: f64 = sbPosX()[b]
+        if prevX < 0.0 and x >= 0.0 {
+            let tc: f64 = t - 0.0005 * x / (x - prevX)
+            if firstCross < 0.0 {
+                firstCross = tc
+            } elif period == 0.0 {
+                period = tc - firstCross
+            }
+        }
+        prevX = x
+        if s % 100 == 0 {
+            let e: f64 = sbKineticEnergy() + sbGravityEnergy() + sbElasticEnergy()
+            let d: f64 = (e - e0) / (m * g * len)
+            if d < 0.0 {
+                emax = sbMaxAbs(emax, 0.0 - d)
+            } else {
+                emax = sbMaxAbs(emax, d)
+            }
+        }
+    }
+    let err: f64 = (period - tRef) / tRef
+    printf("pendulum: measured %.5f s, reference %.5f s, error %.4f percent, energy drift %.2e of m g L\n", period, tRef, 100.0 * err, emax)
+    if err < 0.0005 and err > -0.0005 and emax < 0.01 {
+        println("PASS soft_pendulum")
+        return 0
+    }
+    println("FAIL soft_pendulum")
+    return 1
+}
+
+function sbMaxAbs(a: f64, b: f64) -> f64 {
+    if b > a {
+        return b
+    }
+    return a
+}

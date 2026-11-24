@@ -1,0 +1,169 @@
+# @module physics.viz
+# Drawing helpers for the examples. Renders a World through stdlib/render3d,
+# a software rasteriser, so scenes can be recorded headless with
+# `flow record`.
+#
+# Camera and projection matrices live in module-level arrays (module statics
+# cannot hold structs, but they can hold arrays).
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import physics.math.vec3 { Vec3 }
+import physics.math.quat { Quat, quat_to_mat3, quat_rotate }
+import physics.math.mat3 { Mat3 }
+import physics.shapes { Shape, SHAPE_SPHERE, SHAPE_BOX, SHAPE_CAPSULE, SHAPE_PLANE, SHAPE_HEIGHTFIELD, hf_get }
+import physics.body { Body }
+import physics.world { World }
+
+let mut viz_proj: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+let mut viz_view: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+let mut viz_vp: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+let mut viz_model: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+export function viz_init(w: i32, h: i32, fov_deg: f32) -> bool {
+    if !r3d_init(w, h) {
+        return false
+    }
+    r3d_set_ambient(0.30)
+    let pproj: ptr<f32> = viz_proj
+    m4_perspective(pproj, r3d_radians(fov_deg), r3d_aspect(), 0.1, 200.0)
+    return true
+}
+
+export function viz_camera(ex: f32, ey: f32, ez: f32, tx: f32, ty: f32, tz: f32) -> void {
+    let pview: ptr<f32> = viz_view
+    let pvp: ptr<f32> = viz_vp
+    m4_look_at(pview, v3(ex, ey, ez), v3(tx, ty, tz), v3(0.0, 1.0, 0.0))
+    m4_mul(pvp, viz_proj, viz_view)
+}
+
+export function viz_clear(top_r: f32, top_g: f32, top_b: f32, bot_r: f32, bot_g: f32, bot_b: f32) -> void {
+    r3d_clear_gradient(v3(top_r, top_g, top_b), v3(bot_r, bot_g, bot_b))
+}
+
+# Model matrix from a pose.
+function set_model(pos: Vec3, rot: Quat) -> void {
+    let r: Mat3 = quat_to_mat3(rot)
+    viz_model[0] = r.r0.x as f32
+    viz_model[1] = r.r0.y as f32
+    viz_model[2] = r.r0.z as f32
+    viz_model[3] = pos.x as f32
+    viz_model[4] = r.r1.x as f32
+    viz_model[5] = r.r1.y as f32
+    viz_model[6] = r.r1.z as f32
+    viz_model[7] = pos.y as f32
+    viz_model[8] = r.r2.x as f32
+    viz_model[9] = r.r2.y as f32
+    viz_model[10] = r.r2.z as f32
+    viz_model[11] = pos.z as f32
+    viz_model[12] = 0.0
+    viz_model[13] = 0.0
+    viz_model[14] = 0.0
+    viz_model[15] = 1.0
+}
+
+function light() -> V3 {
+    return v3(0.40, 0.85, 0.30)
+}
+
+export function viz_box(pos: Vec3, rot: Quat, hx: f32, hy: f32, hz: f32, cr: f32, cg: f32, cb: f32) -> void {
+    set_model(pos, rot)
+    r3d_mesh_reset()
+    r3d_mesh_box(v3(0.0, 0.0, 0.0), v3(hx, hy, hz), v3(cr, cg, cb))
+    r3d_draw_mesh(viz_model, viz_vp, light(), R3D_GOURAUD)
+}
+
+export function viz_sphere(pos: Vec3, rot: Quat, radius: f32, cr: f32, cg: f32, cb: f32) -> void {
+    set_model(pos, rot)
+    r3d_mesh_reset()
+    # The sphere mesh shades darker than the box mesh at the same colour, so
+    # it gets a higher ambient term while it is drawn.
+    r3d_mesh_sphere(v3(0.0, 0.0, 0.0), radius, 14, 10, v3(cr, cg, cb))
+    r3d_set_ambient(0.62)
+    r3d_draw_mesh(viz_model, viz_vp, light(), R3D_GOURAUD)
+    r3d_set_ambient(0.30)
+}
+
+# A capsule as a chain of overlapping spheres along its axis.
+export function viz_capsule(pos: Vec3, rot: Quat, radius: f32, half_height: f32, cr: f32, cg: f32, cb: f32) -> void {
+    let n: i32 = 7
+    for i in 0 to n {
+        let t: f64 = -1.0 + 2.0 * (i as f64) / ((n - 1) as f64)
+        let off: Vec3 = quat_rotate(rot, Vec3 { x: 0.0, y: t * (half_height as f64), z: 0.0 })
+        let p: Vec3 = Vec3 { x: pos.x + off.x, y: pos.y + off.y, z: pos.z + off.z }
+        viz_sphere(p, rot, radius, cr, cg, cb)
+    }
+}
+
+# Draw one body of a world with a flat colour. Planes and heightfields draw
+# through viz_floor and viz_terrain.
+export function viz_body(w: ptr<World>, id: i32, cr: f32, cg: f32, cb: f32) -> void {
+    let b: ptr<Body> = &w.bodies[id]
+    if b.shape.kind == SHAPE_SPHERE {
+        viz_sphere(b.pos, b.rot, b.shape.radius as f32, cr, cg, cb)
+    }
+    if b.shape.kind == SHAPE_BOX {
+        viz_box(b.pos, b.rot, b.shape.half.x as f32, b.shape.half.y as f32, b.shape.half.z as f32, cr, cg, cb)
+    }
+    if b.shape.kind == SHAPE_CAPSULE {
+        viz_capsule(b.pos, b.rot, b.shape.radius as f32, b.shape.half_height as f32, cr, cg, cb)
+    }
+}
+
+# Checkerboard floor at height y covering [-extent, extent] in x and z.
+export function viz_floor(y: f32, extent: f32, cells: i32, dark_r: f32, dark_g: f32, dark_b: f32, light_r: f32, light_g: f32, light_b: f32) -> void {
+    let step: f32 = 2.0 * extent / (cells as f32)
+    for i in 0 to cells {
+        for j in 0 to cells {
+            let x0: f32 = 0.0 - extent + (i as f32) * step
+            let z0: f32 = 0.0 - extent + (j as f32) * step
+            let mut c: V3 = v3(dark_r, dark_g, dark_b)
+            if (i + j) % 2 == 0 {
+                c = v3(light_r, light_g, light_b)
+            }
+            let p0: V3 = v3(x0, y, z0)
+            let p1: V3 = v3(x0 + step, y, z0)
+            let p2: V3 = v3(x0 + step, y, z0 + step)
+            let p3: V3 = v3(x0, y, z0 + step)
+            r3d_tri(viz_vp, p0, p2, p1, c, c, c)
+            r3d_tri(viz_vp, p0, p3, p2, c, c, c)
+        }
+    }
+}
+
+# Heightfield as shaded triangles, coloured by height.
+export function viz_terrain(w: ptr<World>, id: i32, cr: f32, cg: f32, cb: f32) -> void {
+    let s: Shape = w.bodies[id].shape
+    for iz in 0 to s.hf_nz - 1 {
+        for ix in 0 to s.hf_nx - 1 {
+            let x0: f32 = (s.hf_ox + (ix as f64) * s.hf_cell) as f32
+            let z0: f32 = (s.hf_oz + (iz as f64) * s.hf_cell) as f32
+            let x1: f32 = x0 + (s.hf_cell as f32)
+            let z1: f32 = z0 + (s.hf_cell as f32)
+            let h00: f32 = hf_get(s, ix, iz) as f32
+            let h10: f32 = hf_get(s, ix + 1, iz) as f32
+            let h01: f32 = hf_get(s, ix, iz + 1) as f32
+            let h11: f32 = hf_get(s, ix + 1, iz + 1) as f32
+            let k: f32 = 0.85 + 0.15 * (h00 - (s.hf_ymin as f32)) / ((s.hf_ymax - s.hf_ymin) as f32 + 0.001)
+            let c: V3 = v3(cr * k, cg * k, cb * k)
+            let a: V3 = v3(x0, h00, z0)
+            let b: V3 = v3(x1, h10, z0)
+            let d: V3 = v3(x0, h01, z1)
+            let e: V3 = v3(x1, h11, z1)
+            let shade: f32 = if (ix + iz) % 2 == 0 { 1.0 } else { 0.93 }
+            let c2: V3 = v3(c.x * shade, c.y * shade, c.z * shade)
+            r3d_tri(viz_vp, a, e, b, c2, c2, c2)
+            r3d_tri(viz_vp, a, d, e, c2, c2, c2)
+        }
+    }
+}
+
+# A line between two world points, for joints and axes.
+export function viz_line(a: Vec3, b: Vec3, cr: f32, cg: f32, cb: f32) -> void {
+    r3d_line3(viz_vp, v3(a.x as f32, a.y as f32, a.z as f32), v3(b.x as f32, b.y as f32, b.z as f32), v3(cr, cg, cb))
+}
+
+export function viz_finish(g: Gfx) -> void {
+    r3d_present(g)
+}

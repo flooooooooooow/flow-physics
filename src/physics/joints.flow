@@ -1,0 +1,275 @@
+# @module physics.joints
+# Joints built from constraint rows.
+#
+#   ball        anchor points coincide
+#   hinge       ball plus the hinge axes stay parallel; optional angle limits
+#               and a motor about the axis
+#   distance    anchor points stay a fixed distance apart
+#   suspension  wheel on a prismatic axis: the hub slides along an axis
+#               fixed in body A with a spring and damper, the hub axle stays
+#               aligned with an axle fixed in A, and the hub is free to spin
+#               about it (optionally driven or braked by a motor)
+#
+# Anchors and axes are stored in body-local coordinates. Each joint owns a
+# fixed set of row slots; unused slots have mode ROW_NONE.
+
+import physics.math.scalar { absf, clampf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_neg, vec3_length, vec3_normalize, vec3_perp }
+import physics.math.quat { quat_rotate, quat_inv_rotate }
+import physics.body { Body }
+import physics.rows { JRow, row_zero, row_make, row_warm_start, row_solve, row_solve_p, ROW_NONE, ROW_EQUALITY, ROW_LIMIT }
+
+export const JOINT_BALL: i32 = 1
+export const JOINT_HINGE: i32 = 2
+export const JOINT_DISTANCE: i32 = 3
+export const JOINT_SUSPENSION: i32 = 4
+
+export const MAX_ROWS: i32 = 9
+
+export struct Joint {
+    kind: i32,
+    a: i32,
+    b: i32,
+    la: Vec3,
+    lb: Vec3,
+    axis_a: Vec3,
+    axis_b: Vec3,
+    ref_a: Vec3,
+    ref_b: Vec3,
+    axle_a: Vec3,
+    axle_b: Vec3,
+    perp_a: Vec3,
+    perp_axle: Vec3,
+    length: f64,
+    collide_connected: i32,
+    limit_on: i32,
+    limit_lo: f64,
+    limit_hi: f64,
+    motor_on: i32,
+    motor_speed: f64,
+    motor_max: f64,
+    spring_k: f64,
+    spring_c: f64,
+    angle: f64,
+    offset: f64,
+    rows: array<JRow, 9>
+}
+
+export function joint_blank(kind: i32, a: i32, b: i32) -> Joint {
+    let z: JRow = row_zero()
+    return Joint {
+        kind: kind,
+        a: a,
+        b: b,
+        la: vec3_zero(),
+        lb: vec3_zero(),
+        axis_a: vec3(0.0, 1.0, 0.0),
+        axis_b: vec3(0.0, 1.0, 0.0),
+        ref_a: vec3(1.0, 0.0, 0.0),
+        ref_b: vec3(1.0, 0.0, 0.0),
+        axle_a: vec3(1.0, 0.0, 0.0),
+        axle_b: vec3(1.0, 0.0, 0.0),
+        perp_a: vec3(1.0, 0.0, 0.0),
+        perp_axle: vec3(0.0, 1.0, 0.0),
+        length: 0.0,
+        collide_connected: 0,
+        limit_on: 0,
+        limit_lo: 0.0,
+        limit_hi: 0.0,
+        motor_on: 0,
+        motor_speed: 0.0,
+        motor_max: 0.0,
+        spring_k: 0.0,
+        spring_c: 0.0,
+        angle: 0.0,
+        offset: 0.0,
+        rows: [z, z, z, z, z, z, z, z, z]
+    }
+}
+
+const BIG: f64 = 1.0e30
+
+# Signed angle of rv_b relative to rv_a about unit axis u, in (-pi, pi].
+function signed_angle(u: Vec3, rv_a: Vec3, rv_b: Vec3) -> f64 {
+    return atan2(vec3_dot(u, vec3_cross(rv_a, rv_b)), vec3_dot(rv_a, rv_b))
+}
+
+# Current relative angle of a hinge or suspension axle, for reading back.
+export function joint_angle(j: ptr<Joint>, bodies: ptr<Body>) -> f64 {
+    let a: ptr<Body> = &bodies[j.a]
+    let b: ptr<Body> = &bodies[j.b]
+    let u: Vec3 = quat_rotate(a.rot, j.axis_a)
+    return signed_angle(u, quat_rotate(a.rot, j.ref_a), quat_rotate(b.rot, j.ref_b))
+}
+
+# Slide position of a suspension hub along its axis.
+export function joint_slide(j: ptr<Joint>, bodies: ptr<Body>) -> f64 {
+    let a: ptr<Body> = &bodies[j.a]
+    let b: ptr<Body> = &bodies[j.b]
+    let d: Vec3 = vec3_sub(vec3_add(b.pos, quat_rotate(b.rot, j.lb)), vec3_add(a.pos, quat_rotate(a.rot, j.la)))
+    return vec3_dot(d, quat_rotate(a.rot, j.axis_a))
+}
+
+function linear_rows(j: ptr<Joint>, a: ptr<Body>, b: ptr<Body>, ra: Vec3, rb: Vec3, d: Vec3) -> void {
+    for k in 0 to 3 {
+        let l: Vec3 = if k == 0 { vec3(1.0, 0.0, 0.0) } else { if k == 1 { vec3(0.0, 1.0, 0.0) } else { vec3(0.0, 0.0, 1.0) } }
+        j.rows[k] = row_make(a, b, l, vec3_cross(ra, l), vec3_cross(rb, l), vec3_dot(d, l), 0.0, 0.0, -BIG, BIG, ROW_EQUALITY, j.rows[k])
+    }
+}
+
+# Two rows that keep axis v (on B) parallel to axis u (on A).
+function align_rows(j: ptr<Joint>, a: ptr<Body>, b: ptr<Body>, u: Vec3, v: Vec3, c1: Vec3, slot: i32) -> void {
+    let c2: Vec3 = vec3_cross(u, c1)
+    let e: Vec3 = vec3_cross(u, v)
+    j.rows[slot] = row_make(a, b, vec3_zero(), c1, c1, vec3_dot(c1, e), 0.0, 0.0, -BIG, BIG, ROW_EQUALITY, j.rows[slot])
+    j.rows[slot + 1] = row_make(a, b, vec3_zero(), c2, c2, vec3_dot(c2, e), 0.0, 0.0, -BIG, BIG, ROW_EQUALITY, j.rows[slot + 1])
+}
+
+# Angle limit rows about axis u. lower uses +u, upper uses -u.
+function angle_limit_rows(j: ptr<Joint>, a: ptr<Body>, b: ptr<Body>, u: Vec3, theta: f64, h: f64, slot: i32) -> void {
+    let lo_c: f64 = theta - j.limit_lo
+    let hi_c: f64 = j.limit_hi - theta
+    let nu: Vec3 = vec3_neg(u)
+    let mut lo_bias: f64 = 0.0
+    if lo_c > 0.0 {
+        lo_bias = lo_c / h
+    }
+    let mut hi_bias: f64 = 0.0
+    if hi_c > 0.0 {
+        hi_bias = hi_c / h
+    }
+    j.rows[slot] = row_make(a, b, vec3_zero(), u, u, lo_c, 0.0, lo_bias, 0.0, BIG, ROW_LIMIT, j.rows[slot])
+    j.rows[slot + 1] = row_make(a, b, vec3_zero(), nu, nu, hi_c, 0.0, hi_bias, 0.0, BIG, ROW_LIMIT, j.rows[slot + 1])
+}
+
+# Compute geometry and rows for this step. Number of live slots is returned.
+export function joint_prepare(j: ptr<Joint>, bodies: ptr<Body>, h: f64) -> void {
+    let a: ptr<Body> = &bodies[j.a]
+    let b: ptr<Body> = &bodies[j.b]
+    let ra: Vec3 = quat_rotate(a.rot, j.la)
+    let rb: Vec3 = quat_rotate(b.rot, j.lb)
+    let d: Vec3 = vec3_sub(vec3_add(b.pos, rb), vec3_add(a.pos, ra))
+    if j.kind == JOINT_BALL {
+        linear_rows(j, a, b, ra, rb, d)
+        return
+    }
+    if j.kind == JOINT_HINGE {
+        linear_rows(j, a, b, ra, rb, d)
+        let u: Vec3 = quat_rotate(a.rot, j.axis_a)
+        let v: Vec3 = quat_rotate(b.rot, j.axis_b)
+        align_rows(j, a, b, u, v, quat_rotate(a.rot, j.perp_a), 3)
+        let theta: f64 = signed_angle(u, quat_rotate(a.rot, j.ref_a), quat_rotate(b.rot, j.ref_b))
+        j.angle = theta
+        if j.limit_on != 0 {
+            angle_limit_rows(j, a, b, u, theta, h, 5)
+        } else {
+            j.rows[5] = row_zero()
+            j.rows[6] = row_zero()
+        }
+        if j.motor_on != 0 {
+            let cap: f64 = j.motor_max * h
+            j.rows[7] = row_make(a, b, vec3_zero(), u, u, 0.0, 0.0, -j.motor_speed, -cap, cap, ROW_NONE, j.rows[7])
+        } else {
+            j.rows[7] = row_zero()
+        }
+        return
+    }
+    if j.kind == JOINT_DISTANCE {
+        let len: f64 = vec3_length(d)
+        let mut n: Vec3 = vec3(0.0, 1.0, 0.0)
+        if len > 1.0e-9 {
+            n = vec3_scale(d, 1.0 / len)
+        }
+        j.rows[0] = row_make(a, b, n, vec3_cross(ra, n), vec3_cross(rb, n), len - j.length, 0.0, 0.0, -BIG, BIG, ROW_EQUALITY, j.rows[0])
+        return
+    }
+    if j.kind == JOINT_SUSPENSION {
+        let axis: Vec3 = quat_rotate(a.rot, j.axis_a)
+        let p1: Vec3 = quat_rotate(a.rot, j.perp_a)
+        let p2: Vec3 = vec3_cross(axis, p1)
+        let rad: Vec3 = vec3_add(ra, d)
+        j.rows[0] = row_make(a, b, p1, vec3_cross(rad, p1), vec3_cross(rb, p1), vec3_dot(d, p1), 0.0, 0.0, -BIG, BIG, ROW_EQUALITY, j.rows[0])
+        j.rows[1] = row_make(a, b, p2, vec3_cross(rad, p2), vec3_cross(rb, p2), vec3_dot(d, p2), 0.0, 0.0, -BIG, BIG, ROW_EQUALITY, j.rows[1])
+        let u: Vec3 = quat_rotate(a.rot, j.axle_a)
+        let v: Vec3 = quat_rotate(b.rot, j.axle_b)
+        align_rows(j, a, b, u, v, quat_rotate(a.rot, j.perp_axle), 2)
+        let s: f64 = vec3_dot(d, axis)
+        j.offset = s
+        let ra_s: Vec3 = vec3_cross(rad, axis)
+        let rb_s: Vec3 = vec3_cross(rb, axis)
+        if j.spring_k > 0.0 or j.spring_c > 0.0 {
+            let denom: f64 = j.spring_c + h * j.spring_k
+            let gamma: f64 = 1.0 / (h * denom)
+            let beta: f64 = h * j.spring_k / denom
+            j.rows[4] = row_make(a, b, axis, ra_s, rb_s, 0.0, gamma, beta / h * (s - j.length), -BIG, BIG, ROW_NONE, j.rows[4])
+        } else {
+            j.rows[4] = row_zero()
+        }
+        if j.limit_on != 0 {
+            let lo_c: f64 = s - j.limit_lo
+            let hi_c: f64 = j.limit_hi - s
+            let mut lo_bias: f64 = 0.0
+            if lo_c > 0.0 {
+                lo_bias = lo_c / h
+            }
+            let mut hi_bias: f64 = 0.0
+            if hi_c > 0.0 {
+                hi_bias = hi_c / h
+            }
+            j.rows[5] = row_make(a, b, axis, ra_s, rb_s, lo_c, 0.0, lo_bias, 0.0, BIG, ROW_LIMIT, j.rows[5])
+            j.rows[6] = row_make(a, b, vec3_neg(axis), vec3_neg(ra_s), vec3_neg(rb_s), hi_c, 0.0, hi_bias, 0.0, BIG, ROW_LIMIT, j.rows[6])
+        } else {
+            j.rows[5] = row_zero()
+            j.rows[6] = row_zero()
+        }
+        if j.motor_on != 0 {
+            let cap: f64 = j.motor_max * h
+            j.rows[7] = row_make(a, b, vec3_zero(), u, u, 0.0, 0.0, -j.motor_speed, -cap, cap, ROW_NONE, j.rows[7])
+        } else {
+            j.rows[7] = row_zero()
+        }
+        return
+    }
+}
+
+export function joint_warm_start(j: ptr<Joint>, bodies: ptr<Body>) -> void {
+    let a: ptr<Body> = &bodies[j.a]
+    let b: ptr<Body> = &bodies[j.b]
+    for k in 0 to 9 {
+        if j.rows[k].imp != 0.0 {
+            row_warm_start(a, b, &j.rows[k])
+        }
+    }
+}
+
+export function joint_solve(j: ptr<Joint>, bodies: ptr<Body>) -> void {
+    let a: ptr<Body> = &bodies[j.a]
+    let b: ptr<Body> = &bodies[j.b]
+    for k in 0 to 9 {
+        if j.rows[k].eff != 0.0 {
+            row_solve(a, b, &j.rows[k])
+        }
+    }
+}
+
+export function joint_solve_position(j: ptr<Joint>, bodies: ptr<Body>, erp_over_h: f64) -> void {
+    let a: ptr<Body> = &bodies[j.a]
+    let b: ptr<Body> = &bodies[j.b]
+    for k in 0 to 9 {
+        if j.rows[k].eff != 0.0 {
+            row_solve_p(a, b, &j.rows[k], erp_over_h)
+        }
+    }
+}
+
+# For equality rows, bias = J v_old so that J (v_old + v_new) = 0.
+export function joint_trapezoid_bias(j: ptr<Joint>, bodies: ptr<Body>) -> void {
+    let a: ptr<Body> = &bodies[j.a]
+    let b: ptr<Body> = &bodies[j.b]
+    for k in 0 to 9 {
+        if j.rows[k].mode == ROW_EQUALITY and j.rows[k].eff != 0.0 {
+            let r: ptr<JRow> = &j.rows[k]
+            j.rows[k].bias = vec3_dot(r.l, vec3_sub(b.prev_v, a.prev_v)) + vec3_dot(r.rbx, b.prev_w) - vec3_dot(r.rax, a.prev_w)
+        }
+    }
+}

@@ -1,0 +1,7 @@
+import physics.testkit { tk_check, tk_near, tk_finish }
+
+function main() -> i32 {
+    tk_check("true holds", 1 + 1 == 2)
+    tk_near("near", 0.1 + 0.2, 0.3, 1e-12)
+    return tk_finish()
+}

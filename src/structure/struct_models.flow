@@ -1,0 +1,432 @@
+# @module structure.struct_models
+# Structural models built on the solver in struct_fem.flow, in one module: chassis models and the load
+# transfer coupling (struct_chassis), suspension link and wishbone checks tied to Herbie
+# (struct_suspension) and the tire carcass ring (struct_tire).
+
+import .struct_fem { struct_pi, struct_abs, struct_min, struct_max, struct_clamp, struct_f64s, struct_i32s, struct_clock, struct_lu_solve, struct_out, struct_line, struct_num, struct_check_rel, struct_check_range, struct_check, struct_finish, struct_csv_open, struct_csv_text, struct_csv_num, struct_csv_close, StructBand, struct_band_new, struct_band_add, struct_band_get, struct_band_copy, struct_band_mul, struct_band_chol, struct_band_solve, struct_jacobi, struct_gen_dense, struct_eig_subspace, StructModel, struct_model_new, struct_nnodes, struct_nelems, struct_nfree, struct_bandwidth, struct_add_node, struct_fix, struct_fix_all, struct_fix_planar_xy, struct_load, struct_add_frame, struct_add_truss, struct_add_mass, struct_add_spring, struct_frame_klocal, struct_frame_mlocal, struct_frame_kglocal, struct_elem_forces, struct_udl, struct_setup, struct_assemble, struct_solve_static, struct_axial_forces, struct_modes, struct_buckling, struct_reactions, struct_modes_free }
+import herbie.structures { axialStress, eulerBucklingLoad, yieldSafetyFactor, goodmanUtilization, minersDamageStep }
+
+
+# ================================================================================
+# from struct_chassis.flow
+# ================================================================================
+# Chassis models built from parameters, torsional and bending stiffness measurements, and the
+# load transfer distribution with a finite torsional stiffness.
+#
+# Space frame: stations along x, four nodes per station (lower left, lower right, upper left, upper
+# right), longitudinal rails, a rectangular hoop at every station and optional bracing by one diagonal per bay on the
+# side, top and bottom faces. Tubes are round, outside diameter d and wall
+# t. Frame axes: x forward, y left, z up, ground at z = 0 at the lower nodes. Wheel ends are the
+# lower nodes of the first and last station.
+# Monocoque: a uniform closed thin-walled beam, Bredt-Batho torsion constant
+# J = 4 A_m^2 / (integral ds / t) (Bredt 1896; Megson, Aircraft Structures, ch. 9) with one
+# frame element per station.
+#
+# Tube material, assumption: chromium-molybdenum steel 4130 normalised, E = 205 GPa, G = 80 GPa,
+# density 7850 kg/m^3 (ASM Handbook; Shigley, Mechanical Engineering Design, table A-5 gives
+# 207 GPa for steel). The numbers are inputs of the spec.
+
+
+export struct StructChassisSpec {
+    wheelbase: f64,
+    track: f64,
+    height: f64,
+    nstations: i32,
+    tube_d: f64,
+    tube_t: f64,
+    e: f64,
+    g: f64,
+    rho: f64,
+    side_braces: i32,
+    top_braces: i32,
+    payload_kg: f64
+}
+
+# Reference tube frame in the class of a small race car: wheelbase 2.4 m, track 1.4 m, height
+# 0.6 m, 6 bays, 25 mm by 2 mm tubes, one diagonal per bay on all four faces. ASSUMPTION:
+# dimensions are typical of a sports-racing tube frame and are not taken from a specific car.
+export function struct_spec_tubeframe() -> StructChassisSpec {
+    return StructChassisSpec {
+        wheelbase: 2.4, track: 1.4, height: 0.6, nstations: 6, tube_d: 0.025, tube_t: 0.002,
+        e: 205.0e9, g: 80.0e9, rho: 7850.0, side_braces: 1, top_braces: 1, payload_kg: 250.0
+    }
+}
+
+export function struct_tube_area(d: f64, t: f64) -> f64 {
+    let di: f64 = d - 2.0 * t
+    return struct_pi() / 4.0 * (d * d - di * di)
+}
+
+export function struct_tube_inertia(d: f64, t: f64) -> f64 {
+    let di: f64 = d - 2.0 * t
+    return struct_pi() / 64.0 * (d * d * d * d - di * di * di * di)
+}
+
+# Node id of corner c (0 lower left, 1 lower right, 2 upper left, 3 upper right) at station s.
+export function struct_chassis_node(s: i32, c: i32) -> i32 {
+    return 4 * s + c
+}
+
+function frame_add(m: StructModel, sp: StructChassisSpec, i: i32, j: i32) -> void {
+    let a: f64 = struct_tube_area(sp.tube_d, sp.tube_t)
+    let ii: f64 = struct_tube_inertia(sp.tube_d, sp.tube_t)
+    struct_add_frame(m, i, j, sp.e, sp.g, a, ii, ii, 2.0 * ii, sp.rho, 0.0, 0.0, 1.0, 0, 0.5)
+}
+
+# Build the tube frame model. Payload mass is spread over the upper nodes.
+export function struct_chassis_build(sp: StructChassisSpec) -> StructModel {
+    let ns: i32 = sp.nstations
+    let nn: i32 = 4 * (ns + 1)
+    let m: StructModel = struct_model_new(nn + 2, 40 * (ns + 1), 4 * (ns + 1))
+    for s in 0 to (ns + 1) {
+        let x: f64 = sp.wheelbase * (s as f64) / (ns as f64)
+        struct_add_node(m, x, -0.5 * sp.track, 0.0)
+        struct_add_node(m, x, 0.5 * sp.track, 0.0)
+        struct_add_node(m, x, -0.5 * sp.track, sp.height)
+        struct_add_node(m, x, 0.5 * sp.track, sp.height)
+    }
+    for s in 0 to (ns + 1) {
+        let a: i32 = 4 * s
+        frame_add(m, sp, a, a + 1)
+        frame_add(m, sp, a + 2, a + 3)
+        frame_add(m, sp, a, a + 2)
+        frame_add(m, sp, a + 1, a + 3)
+    }
+    for s in 0 to ns {
+        let a: i32 = 4 * s
+        let b: i32 = 4 * (s + 1)
+        for c in 0 to 4 {
+            frame_add(m, sp, a + c, b + c)
+        }
+        if sp.side_braces == 1 {
+            # left side (corners 0 and 2) and right side (1 and 3), diagonal direction alternates
+            if s % 2 == 0 {
+                frame_add(m, sp, a + 0, b + 2)
+                frame_add(m, sp, a + 1, b + 3)
+            } else {
+                frame_add(m, sp, a + 2, b + 0)
+                frame_add(m, sp, a + 3, b + 1)
+            }
+        }
+        if sp.top_braces == 1 {
+            if s % 2 == 0 {
+                frame_add(m, sp, a + 2, b + 3)
+                frame_add(m, sp, a + 0, b + 1)
+            } else {
+                frame_add(m, sp, a + 3, b + 2)
+                frame_add(m, sp, a + 1, b + 0)
+            }
+        }
+    }
+    if sp.payload_kg > 0.0 {
+        for s in 0 to (ns + 1) {
+            struct_add_mass(m, 4 * s + 2, 0.5 * sp.payload_kg / ((ns + 1) as f64))
+            struct_add_mass(m, 4 * s + 3, 0.5 * sp.payload_kg / ((ns + 1) as f64))
+        }
+    }
+    return m
+}
+
+# Rear end supports for the stiffness tests: six restraints that remove the rigid body modes. Rear lower left
+# node in x, y and z, rear lower right node in x and z (stops yaw and holds it vertically), and the
+# rear upper left node in x (stops pitch about the line through the two lower nodes).
+function rear_supports(m: StructModel, ns: i32) -> void {
+    let r: i32 = 4 * ns
+    struct_fix(m, r, 0)
+    struct_fix(m, r, 1)
+    struct_fix(m, r, 2)
+    struct_fix(m, r + 1, 0)
+    struct_fix(m, r + 1, 2)
+    struct_fix(m, r + 2, 0)
+}
+
+# Torsional stiffness in N m/rad: rear lower nodes held vertically, equal and opposite vertical
+# forces F at the front lower nodes, K = (F track) / twist with twist = (uz_left - uz_right)/track
+# (as in Milliken and Milliken, Race Car Vehicle Dynamics, section 18.2, and Riley and George,
+# SAE 2002-01-3300). The model is built fresh by the caller.
+export function struct_chassis_torsion(sp: StructChassisSpec) -> f64 {
+    let m: StructModel = struct_chassis_build(sp)
+    rear_supports(m, sp.nstations)
+    let f: f64 = 1000.0
+    struct_load(m, 0, 2, f)
+    struct_load(m, 1, 2, -f)
+    if struct_solve_static(m) != 0 {
+        return 0.0 - 1.0
+    }
+    let twist: f64 = (m.u[6 * 0 + 2] - m.u[6 * 1 + 2]) / sp.track
+    return f * sp.track / twist
+}
+
+# Vertical bending stiffness, N/m: the lower nodes at both ends held vertically (front left also in x and y,
+# front right in x), a vertical load at the lower nodes of the middle station, K = F / deflection (two nodes loaded, mean deflection).
+export function struct_chassis_bending(sp: StructChassisSpec) -> f64 {
+    let m: StructModel = struct_chassis_build(sp)
+    let ns: i32 = sp.nstations
+    struct_fix(m, 0, 0)
+    struct_fix(m, 0, 1)
+    struct_fix(m, 0, 2)
+    struct_fix(m, 1, 0)
+    struct_fix(m, 1, 2)
+    struct_fix(m, 4 * ns, 2)
+    struct_fix(m, 4 * ns + 1, 2)
+    let mid: i32 = ns / 2
+    struct_load(m, 4 * mid, 2, -500.0)
+    struct_load(m, 4 * mid + 1, 2, -500.0)
+    if struct_solve_static(m) != 0 {
+        return 0.0 - 1.0
+    }
+    let d: f64 = -0.5 * (m.u[6 * (4 * mid) + 2] + m.u[6 * (4 * mid + 1) + 2])
+    return 1000.0 / d
+}
+
+# First free-free torsion and bending frequencies in Hz (lowest two elastic modes of each kind are
+# returned in out[0..5]: the six lowest elastic modes in ascending order). nev = 6.
+export function struct_chassis_modes(sp: StructChassisSpec, hz: ptr<f64>) -> i32 {
+    let m: StructModel = struct_chassis_build(sp)
+    let phi: ptr<f64> = struct_f64s(1)
+    return struct_modes_free(m, 6, hz, phi)
+}
+
+# Monocoque as a beam: closed rectangular section of outside width w and height h, wall thickness t
+# (uniform), length len. Torsion constant by Bredt-Batho with the mid-line area, second moments
+# of the thin-walled section. Returns the model with ns elements along x. Used for the closed
+# form check K = G J / L.
+export function struct_monocoque_build(len: f64, w: f64, h: f64, t: f64, e: f64, g: f64, rho: f64, ns: i32) -> StructModel {
+    let wm: f64 = w - t
+    let hm: f64 = h - t
+    let am: f64 = wm * hm
+    let perim: f64 = 2.0 * (wm + hm)
+    let j: f64 = 4.0 * am * am / (perim / t)
+    let a: f64 = 2.0 * t * (wm + hm)
+    let iy: f64 = (w * h * h * h - (w - 2.0 * t) * (h - 2.0 * t) * (h - 2.0 * t) * (h - 2.0 * t)) / 12.0
+    let iz: f64 = (h * w * w * w - (h - 2.0 * t) * (w - 2.0 * t) * (w - 2.0 * t) * (w - 2.0 * t)) / 12.0
+    let m: StructModel = struct_model_new(ns + 2, ns + 2, 4)
+    for k in 0 to (ns + 1) {
+        struct_add_node(m, len * (k as f64) / (ns as f64), 0.0, 0.0)
+    }
+    for k in 0 to ns {
+        struct_add_frame(m, k, k + 1, e, g, a, iy, iz, j, rho, 0.0, 0.0, 1.0, 0, 0.5)
+    }
+    return m
+}
+
+export function struct_monocoque_j(w: f64, h: f64, t: f64) -> f64 {
+    let wm: f64 = w - t
+    let hm: f64 = h - t
+    let am: f64 = wm * hm
+    let perim: f64 = 2.0 * (wm + hm)
+    return 4.0 * am * am / (perim / t)
+}
+
+# ---- Load transfer with a flexible chassis ---------------------------------------------------
+
+export struct StructLLT {
+    d_wf: f64,
+    d_wr: f64,
+    lltd_front: f64,
+    shift_front: f64,
+    shift_rear: f64,
+    phi_f: f64,
+    phi_r: f64,
+    twist: f64
+}
+
+# Lateral load transfer with the chassis as a torsional spring between the front and rear roll
+# stiffnesses. Inputs: kf, kr roll stiffness of the front and rear suspension (N m/rad), kc the
+# chassis torsional stiffness (N m/rad, use a very large value for a rigid chassis), a_f the
+# fraction of the total roll moment applied at the front section (for example the front share of
+# the sprung weight), m_roll the total roll moment about the roll axis (N m), tf and tr the front
+# and rear track widths (m).
+# Equations (front and rear sections rolling by phi_f and phi_r, chassis torque kc (phi_f - phi_r)):
+#   (kf + kc) phi_f - kc phi_r = a_f M
+#   -kc phi_f + (kr + kc) phi_r = (1 - a_f) M
+# with D = kf kr + kc (kf + kr):
+#   phi_f = ((kr + kc) a_f M + kc (1 - a_f) M) / D
+#   phi_r = (kc a_f M + (kf + kc)(1 - a_f) M) / D
+# The axle moments are kf phi_f and kr phi_r. Load transfer per axle: moment / track. The shift is
+# the change relative to a rigid chassis, where phi_f = phi_r = M / (kf + kr).
+# This is the roll-stiffness distribution analysis of Milliken and Milliken, Race Car Vehicle
+# Dynamics, chapters 18 and 17 (lateral load transfer distribution) with the chassis spring of
+# section 18.2 (Riley and George, SAE 2002-01-3300 treat the same model).
+export function struct_load_transfer(kf: f64, kr: f64, kc: f64, a_f: f64, m_roll: f64, tf: f64, tr: f64) -> StructLLT {
+    let d: f64 = kf * kr + kc * (kf + kr)
+    let mf: f64 = a_f * m_roll
+    let mr: f64 = (1.0 - a_f) * m_roll
+    let pf: f64 = ((kr + kc) * mf + kc * mr) / d
+    let pr: f64 = (kc * mf + (kf + kc) * mr) / d
+    let axf: f64 = kf * pf
+    let axr: f64 = kr * pr
+    let prig: f64 = m_roll / (kf + kr)
+    return StructLLT {
+        d_wf: axf / tf,
+        d_wr: axr / tr,
+        lltd_front: axf / m_roll,
+        shift_front: (axf - kf * prig) / tf,
+        shift_rear: (axr - kr * prig) / tr,
+        phi_f: pf,
+        phi_r: pr,
+        twist: pf - pr
+    }
+}
+
+
+# ================================================================================
+# from struct_suspension.flow
+# ================================================================================
+# Suspension link and wishbone checks with the beam and truss solver: member forces from tire patch
+# loads, stress, buckling and fatigue. Ties to Herbie's structures module (herbie.structures:
+# axialStress, eulerBucklingLoad, yieldSafetyFactor, goodmanUtilization, minersDamageStep).
+#
+# Fatigue follows Shigley, Mechanical Engineering Design, 10th ed., chapter 6:
+#   endurance limit of the specimen   Se' = 0.5 Su for Su <= 1400 MPa
+#   Marin factors  ka = a Su^b (machined: a = 4.51 MPa^(1-b), b = -0.265)
+#                  kb = 1.24 d^-0.107 for 2.79 <= d <= 51 mm (bending and torsion; axial kb = 1)
+#                  kc = 0.85 for axial loading
+#                  ke = 0.814 for 99 percent reliability
+#   Se = ka kb kc ke Se'
+#   Goodman equivalent alternating stress  sa_eq = sa / (1 - sm / Su)               (rearranged Goodman line)
+#   S-N line through (1e3 cycles, f Su) and (1e6 cycles, Se), f = 0.9:
+#       N = (sa_eq / a_sn)^(1/b_sn), a_sn = (f Su)^2 / Se, b_sn = -(1/3) log10(f Su / Se)
+# Miner's rule is accumulated with herbie.structures.minersDamageStep.
+# Limits: constant amplitude blocks, no notch factors, welded joints are not covered (their fatigue
+# strength is governed by the weld detail, not by Su), no corrosion, no temperature effect.
+
+
+extern {
+    function log10(x: f64) -> f64
+    function pow(x: f64, y: f64) -> f64
+}
+
+# Endurance limit in Pa for an axially loaded machined steel tube of outside diameter d (m, used
+# only to document that kb = 1 for axial load) and ultimate strength su (Pa).
+export function struct_endurance_limit(su: f64) -> f64 {
+    let su_mpa: f64 = su / 1.0e6
+    let sep: f64 = if su_mpa <= 1400.0 { 0.5 * su_mpa } else { 700.0 }
+    let ka: f64 = 4.51 * pow(su_mpa, -0.265)
+    let kc: f64 = 0.85
+    let ke: f64 = 0.814
+    return ka * 1.0 * kc * ke * sep * 1.0e6
+}
+
+# Cycles to failure at alternating stress sa and mean stress sm (all Pa) with ultimate strength su
+# and endurance limit se. Returns 1e12 when the equivalent alternating stress is below se.
+export function struct_cycles_to_failure(sa: f64, sm: f64, su: f64, se: f64) -> f64 {
+    let mut mean: f64 = sm
+    if mean < 0.0 {
+        mean = 0.0
+    }
+    if mean >= su {
+        return 1.0
+    }
+    let sa_eq: f64 = sa / (1.0 - mean / su)
+    if sa_eq <= se {
+        return 1.0e12
+    }
+    let f: f64 = 0.9
+    let a: f64 = (f * su) * (f * su) / se
+    let b: f64 = -log10(f * su / se) / 3.0
+    return pow(sa_eq / a, 1.0 / b)
+}
+
+# Member forces of a three-bar wishbone: two legs from the chassis pickups a1 and a2 to the ball
+# joint b, and a push rod from the pickup p to b. Positions are (x, y, z) triples, a1 = pa[0..2],
+# a2 = pa[3..5], p = pa[6..8], b = pb[0..2]. Load fb[0..2] (N) at b. Writes the axial force of
+# the three bars (tension positive) to n[0..2]. Bars have cross section area a (m^2) and
+# modulus e (Pa).
+export function struct_wishbone_forces(pa: ptr<f64>, pb: ptr<f64>, fb: ptr<f64>, e: f64, a: f64, nforce: ptr<f64>) -> i32 {
+    let m: StructModel = struct_model_new(4, 3, 1)
+    let n1: i32 = struct_add_node(m, pa[0], pa[1], pa[2])
+    let n2: i32 = struct_add_node(m, pa[3], pa[4], pa[5])
+    let n3: i32 = struct_add_node(m, pa[6], pa[7], pa[8])
+    let nb: i32 = struct_add_node(m, pb[0], pb[1], pb[2])
+    struct_add_truss(m, n1, nb, e, a, 7850.0)
+    struct_add_truss(m, n2, nb, e, a, 7850.0)
+    struct_add_truss(m, n3, nb, e, a, 7850.0)
+    struct_fix_all(m, n1)
+    struct_fix_all(m, n2)
+    struct_fix_all(m, n3)
+    struct_load(m, nb, 0, fb[0])
+    struct_load(m, nb, 1, fb[1])
+    struct_load(m, nb, 2, fb[2])
+    let st: i32 = struct_solve_static(m)
+    struct_axial_forces(m, nforce)
+    return st
+}
+
+# Round tube section helpers.
+export function struct_susp_area(d: f64, t: f64) -> f64 {
+    let di: f64 = d - 2.0 * t
+    return struct_pi() / 4.0 * (d * d - di * di)
+}
+
+export function struct_susp_inertia(d: f64, t: f64) -> f64 {
+    let di: f64 = d - 2.0 * t
+    return struct_pi() / 64.0 * (d * d * d * d - di * di * di * di)
+}
+
+
+# ================================================================================
+# from struct_tire.flow
+# ================================================================================
+# Tire carcass radial stiffness as a ring on an elastic foundation. Optional structural hook for
+# the tire model.
+#
+# Model: a circumferentially inextensible circular ring of radius R and bending stiffness EI
+# (N m^2) on a radial elastic foundation of stiffness kf (N/m per metre of circumference) fixed
+# to the hub, loaded by a radial point load P at the contact. With w(theta) = sum_n w_n cos(n theta)
+# the bending strain energy of mode n is (pi EI / (2 R^3)) (n^2 - 1)^2 w_n^2 (curvature change
+# (w'' + w)/R^2 for an inextensible ring, Den Hartog, Advanced Strength of Materials, ch. 6; Timoshenko
+# and Goodier) and the foundation energy is (pi kf R / 2) w_n^2, so
+#     w(0) = (P R^3 / pi) sum_{n >= 1} 1 / (EI (n^2 - 1)^2 + kf R^4)
+#     K_r = P / w(0).
+# The n = 1 term is the rigid translation resisted by the foundation. The mode n = 0 does not exist
+# for an inextensible ring. Inflation pressure, belt tension, rolling and shear of the foundation are
+# not included, so this is the carcass bending stiffness only. In a real tire the inflation
+# pressure dominates the vertical stiffness; use the result as a structural contribution.
+# The test builds the same ring from frame elements and bars with the beam solver and compares.
+
+
+# Radial stiffness of the ring in N/m, summing nmax modes.
+export function struct_ring_radial_stiffness(ei: f64, r: f64, kf: f64, nmax: i32) -> f64 {
+    let mut s: f64 = 0.0
+    for k in 1 to (nmax + 1) {
+        let n: f64 = k as f64
+        let t: f64 = (n * n - 1.0)
+        s = s + 1.0 / (ei * t * t + kf * r * r * r * r)
+    }
+    return struct_pi() / (r * r * r * s)
+}
+
+# The same ring by finite elements: nseg frame elements (Euler-Bernoulli) with a large axial
+# stiffness, one bar from each ring node to the hub of axial stiffness kf R dtheta, hub fixed,
+# radial load P at node 0. Returns the radial deflection of the load point divided into P, that is
+# the stiffness in N/m.
+export function struct_ring_fe_stiffness(ei: f64, r: f64, kf: f64, nseg: i32) -> f64 {
+    let m: StructModel = struct_model_new(nseg + 2, 2 * nseg + 2, 1)
+    let hub: i32 = struct_add_node(m, 0.0, 0.0, 0.0)
+    for k in 0 to nseg {
+        let th: f64 = 2.0 * struct_pi() * (k as f64) / (nseg as f64)
+        struct_add_node(m, r * cos(th), r * sin(th), 0.0)
+    }
+    let e: f64 = 1.0e9
+    let ii: f64 = ei / e
+    # large axial stiffness: EA = 1e6 EI / R^2 makes the ring effectively inextensible
+    let a: f64 = 1.0e6 * ii / (r * r)
+    for k in 0 to nseg {
+        let i: i32 = 1 + k
+        let j: i32 = 1 + (k + 1) % nseg
+        struct_add_frame(m, i, j, e, 0.4 * e, a, ii, ii, 2.0 * ii, 1.0, 0.0, 0.0, 1.0, 0, 0.5)
+    }
+    let ds: f64 = 2.0 * struct_pi() * r / (nseg as f64)
+    let ab: f64 = kf * ds * r / e
+    for k in 0 to nseg {
+        struct_add_truss(m, hub, 1 + k, e, ab, 1.0)
+    }
+    struct_fix_all(m, hub)
+    for k in 0 to nseg {
+        struct_fix_planar_xy(m, 1 + k)
+    }
+    struct_load(m, 1, 0, -1000.0)
+    struct_solve_static(m)
+    return 1000.0 / (-m.u[6 * 1])
+}

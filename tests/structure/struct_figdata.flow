@@ -1,0 +1,133 @@
+# Writes the data behind the structure figures to tests/structure/data/struct_fig_*.csv.
+# tests/structure/plot_figures.py makes the PNG files under docs/media.
+# Run from the repository root:  flow run tests/structure/struct_figdata.flow
+import structure.struct_fem { struct_pi, struct_f64s, struct_csv_open, struct_csv_text, struct_csv_num, struct_csv_close, struct_line, StructModel, struct_model_new, struct_add_node, struct_add_frame, struct_fix_all, struct_fix_planar_xy, struct_fix, struct_load, struct_solve_static, struct_modes, struct_modes_free }
+import structure.struct_models { StructChassisSpec, StructLLT, struct_spec_tubeframe, struct_chassis_build, struct_chassis_torsion, struct_load_transfer }
+
+extern {
+    function cosh(x: f64) -> f64
+    function sinh(x: f64) -> f64
+    function exp(x: f64) -> f64
+}
+
+function csv_row4(f: ptr<void>, a: f64, b: f64, c: f64, d: f64) -> void {
+    struct_csv_num(f, a)
+    struct_csv_text(f, ",")
+    struct_csv_num(f, b)
+    struct_csv_text(f, ",")
+    struct_csv_num(f, c)
+    struct_csv_text(f, ",")
+    struct_csv_num(f, d)
+    struct_csv_text(f, "\n")
+}
+
+function main() -> i32 {
+    # cantilever mode shapes, planar beam (bending in x-y only)
+    let n: i32 = 40
+    let d: f64 = 0.05
+    let a: f64 = struct_pi() * d * d / 4.0
+    let ii: f64 = struct_pi() * d * d * d * d / 64.0
+    let m: StructModel = struct_model_new(n + 2, n + 2, 1)
+    for k in 0 to (n + 1) {
+        struct_add_node(m, (k as f64) / (n as f64), 0.0, 0.0)
+    }
+    for k in 0 to n {
+        struct_add_frame(m, k, k + 1, 210.0e9, 80.0e9, a, ii, ii, 2.0 * ii, 7850.0, 0.0, 0.0, 1.0, 0, 0.9)
+    }
+    struct_fix_all(m, 0)
+    for k in 1 to (n + 1) {
+        struct_fix_planar_xy(m, k)
+    }
+    let hz: ptr<f64> = struct_f64s(8)
+    let phi: ptr<f64> = struct_f64s(8 * 6 * (n + 1))
+    struct_modes(m, 3, hz, phi)
+    let nf: i32 = m.cnt[3]
+    let f: ptr<void> = struct_csv_open("tests/structure/data/struct_fig_modes.csv")
+    struct_csv_text(f, "x,mode1_fe,mode2_fe,mode3_fe,mode1_exact,mode2_exact,mode3_exact,hz1,hz2,hz3\n")
+    let betas: ptr<f64> = struct_f64s(3)
+    betas[0] = 1.8751040687
+    betas[1] = 4.6940911330
+    betas[2] = 7.8547574382
+    for k in 0 to (n + 1) {
+        let x: f64 = (k as f64) / (n as f64)
+        struct_csv_num(f, x)
+        for q in 0 to 3 {
+            let g: i32 = m.dmap[6 * k + 1]
+            let tip: i32 = m.dmap[6 * n + 1]
+            struct_csv_text(f, ",")
+            struct_csv_num(f, if k == 0 { 0.0 } else { phi[q * nf + g] / phi[q * nf + tip] })
+        }
+        for q in 0 to 3 {
+            let b: f64 = betas[q]
+            let sg: f64 = (cosh(b) + cos(b)) / (sinh(b) + sin(b))
+            let y: f64 = cosh(b * x) - cos(b * x) - sg * (sinh(b * x) - sin(b * x))
+            let yt: f64 = cosh(b) - cos(b) - sg * (sinh(b) - sin(b))
+            struct_csv_text(f, ",")
+            struct_csv_num(f, y / yt)
+        }
+        for q in 0 to 3 {
+            struct_csv_text(f, ",")
+            struct_csv_num(f, hz[q])
+        }
+        struct_csv_text(f, "\n")
+    }
+    struct_csv_close(f)
+    # chassis under the torsion test
+    let sp: StructChassisSpec = struct_spec_tubeframe()
+    let c: StructModel = struct_chassis_build(sp)
+    let ns: i32 = sp.nstations
+    let r: i32 = 4 * ns
+    struct_fix(c, r, 0)
+    struct_fix(c, r, 1)
+    struct_fix(c, r, 2)
+    struct_fix(c, r + 1, 0)
+    struct_fix(c, r + 1, 2)
+    struct_fix(c, r + 2, 0)
+    struct_load(c, 0, 2, 1000.0)
+    struct_load(c, 1, 2, -1000.0)
+    struct_solve_static(c)
+    let nn: ptr<void> = struct_csv_open("tests/structure/data/struct_fig_chassis_nodes.csv")
+    struct_csv_text(nn, "x,y,z,ux,uy,uz\n")
+    for k in 0 to c.cnt[0] {
+        struct_csv_num(nn, c.xyz[3 * k])
+        struct_csv_text(nn, ",")
+        struct_csv_num(nn, c.xyz[3 * k + 1])
+        struct_csv_text(nn, ",")
+        struct_csv_num(nn, c.xyz[3 * k + 2])
+        struct_csv_text(nn, ",")
+        struct_csv_num(nn, c.u[6 * k])
+        struct_csv_text(nn, ",")
+        struct_csv_num(nn, c.u[6 * k + 1])
+        struct_csv_text(nn, ",")
+        struct_csv_num(nn, c.u[6 * k + 2])
+        struct_csv_text(nn, "\n")
+    }
+    struct_csv_close(nn)
+    let ee: ptr<void> = struct_csv_open("tests/structure/data/struct_fig_chassis_elems.csv")
+    struct_csv_text(ee, "i,j,a,b\n")
+    for e in 0 to c.cnt[1] {
+        csv_row4(ee, c.en[2 * e] as f64, c.en[2 * e + 1] as f64, 0.0, 0.0)
+    }
+    struct_csv_close(ee)
+    # load transfer against chassis stiffness
+    let kt: f64 = struct_chassis_torsion(sp)
+    let lt: ptr<void> = struct_csv_open("tests/structure/data/struct_fig_load_transfer.csv")
+    struct_csv_text(lt, "kc_over_kt,lltd_front,shift_front_N,twist_rad\n")
+    for i in 0 to 25 {
+        let ratio: f64 = exp(-4.0 + 8.0 * (i as f64) / 24.0)
+        let r2: StructLLT = struct_load_transfer(90000.0, 60000.0, ratio * kt, 0.45, 12000.0, 1.4, 1.4)
+        csv_row4(lt, ratio, r2.lltd_front, r2.shift_front, r2.twist)
+    }
+    struct_csv_close(lt)
+    # chassis torsion stiffness against tube diameter
+    let td: ptr<void> = struct_csv_open("tests/structure/data/struct_fig_tube_sweep.csv")
+    struct_csv_text(td, "tube_d_mm,kt_kNm_per_deg,a,b\n")
+    for i in 0 to 6 {
+        let mut s2: StructChassisSpec = struct_spec_tubeframe()
+        s2.tube_d = 0.020 + 0.005 * (i as f64)
+        csv_row4(td, s2.tube_d * 1000.0, struct_chassis_torsion(s2) / 1000.0 * struct_pi() / 180.0, 0.0, 0.0)
+    }
+    struct_csv_close(td)
+    struct_line("figure data written")
+    return 0
+}

@@ -1,0 +1,83 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.scalar { maxf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_length }
+import physics.math.quat { Quat, quat_identity, quat_dot }
+import physics.shapes { shape_box, shape_plane }
+import physics.world { World, world_new, world_step, world_add_body, world_add_static, world_pos, world_rot, world_is_sleeping, world_kinetic_energy, world_set_material, world_contact_count }
+
+function main() -> i32 {
+    let n: i32 = 5
+    let mut w: World = world_new(16, 1)
+    world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    let mut ids: array<i32, 5> = [0, 0, 0, 0, 0]
+    for i in 0 to n {
+        ids[i] = world_add_body(&w, shape_box(0.5, 0.5, 0.5), vec3(0.0, 0.5 + (i as f64), 0.0), quat_identity(), 100.0)
+        world_set_material(&w, ids[i], 0.6, 0.0)
+    }
+    let dt: f64 = 1.0 / 120.0
+    let mut worst_x: f64 = 0.0
+    let mut worst_tilt: f64 = 0.0
+    let mut slept_at: f64 = -1.0
+    for step in 0 to 1200 {
+        world_step(&w, dt)
+        for i in 0 to n {
+            let p: Vec3 = world_pos(&w, ids[i])
+            worst_x = maxf(worst_x, maxf(absf(p.x), absf(p.z)))
+            let q: Quat = world_rot(&w, ids[i])
+            worst_tilt = maxf(worst_tilt, 1.0 - absf(q.w))
+        }
+        if slept_at < 0.0 {
+            let mut all: bool = true
+            for i in 0 to n {
+                if !world_is_sleeping(&w, ids[i]) {
+                    all = false
+                }
+            }
+            if all {
+                slept_at = ((step + 1) as f64) * dt
+            }
+        }
+    }
+    tk_value("time to sleep", slept_at)
+    tk_check("the stack falls asleep", slept_at > 0.0 and slept_at < 5.0)
+    tk_near("no sideways drift", worst_x, 0.0, 0.01)
+    tk_near("no tilting", worst_tilt, 0.0, 1e-4)
+    for i in 0 to n {
+        let want: f64 = 0.5 + (i as f64)
+        let got: f64 = world_pos(&w, ids[i]).y
+        tk_near("box height", got, want, 0.012 * ((i + 1) as f64))
+    }
+    tk_near("kinetic energy is zero asleep", world_kinetic_energy(&w), 0.0, 0.0)
+
+    # A box 30 times heavier than the one under it is also stable. Mass ratios
+    # near 100 need about 80 velocity iterations instead of the default 20.
+    let mut w2: World = world_new(8, 1)
+    world_add_static(&w2, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    let low: i32 = world_add_body(&w2, shape_box(0.5, 0.5, 0.5), vec3(0.0, 0.5, 0.0), quat_identity(), 10.0)
+    let high: i32 = world_add_body(&w2, shape_box(0.5, 0.5, 0.5), vec3(0.0, 1.5, 0.0), quat_identity(), 300.0)
+    for step in 0 to 960 {
+        world_step(&w2, dt)
+    }
+    tk_near("heavy on light: top height", world_pos(&w2, high).y, 1.5, 0.012)
+    tk_near("heavy on light: no drift", world_pos(&w2, high).x, 0.0, 0.01)
+    tk_check("heavy on light sleeps", world_is_sleeping(&w2, high) and world_is_sleeping(&w2, low))
+
+    # Regression: a stack of ten with restitution 0.1. Restitution targets
+    # must be measured before any warm start is applied; measured after, the
+    # warm start of the lower contacts fakes a closing speed on the upper ones
+    # and the tower throws itself apart.
+    let mut w3: World = world_new(16, 1)
+    world_add_static(&w3, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    let mut top: i32 = 0
+    for i in 0 to 10 {
+        top = world_add_body(&w3, shape_box(0.5, 0.5, 0.5), vec3(0.0, 0.5 + (i as f64), 0.0), quat_identity(), 100.0)
+        world_set_material(&w3, top, 0.5, 0.1)
+    }
+    for step in 0 to 720 {
+        world_step(&w3, dt)
+    }
+    tk_near("stack of ten with restitution: top height", world_pos(&w3, top).y, 9.5, 0.06)
+    tk_near("stack of ten with restitution: no drift", world_pos(&w3, top).x, 0.0, 0.02)
+    tk_check("stack of ten with restitution sleeps", world_is_sleeping(&w3, top))
+    return tk_finish()
+}

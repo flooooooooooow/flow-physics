@@ -1,0 +1,68 @@
+# A lattice block dropped on a heightfield comes to rest.
+#
+# A 4 x 4 x 4 block (0.6 m, 32 kg) is dropped 5 cm onto a sloped, wavy height grid generated
+# from a closed-form function. After 4 s the test requires that no node is faster than 0.05 m/s,
+# that no node sinks more than 5 mm into the surface beyond its collision radius (the vertical
+# distance is used, which slightly overstates the depth on a slope). The step must pass the stability check.
+
+import softbody.sbworld { sbInit, sbFinalize, sbStep, sbStartLeapfrog, sbSetGravity, sbSetStep, sbSetContact, sbSetHeightfield, sbPosX, sbPosY, sbPosZ, sbVelX, sbVelY, sbVelZ, sbNodeCount, sbCheckStep, sbCritDt, sbSetVelocityDamping, sbShutdown, sbTotalMass, sbForceY, sbMassArr, sbContactElastic }
+import softbody.sbshapes { sbsBlock }
+
+extern {
+    function sin(x: f64) -> f64
+    function sqrt(x: f64) -> f64
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function printf(fmt: string, ...) -> i32
+}
+
+function terrain(x: f64, z: f64) -> f64 {
+    return 0.05 * sin(1.3 * x) + 0.03 * sin(0.9 * z + 0.4) + 0.02 * x
+}
+
+function main() -> i32 {
+    let nx: i32 = 41
+    let nz: i32 = 41
+    let hf: ptr<f64> = calloc((nx * nz) as i64, 8) as ptr<f64>
+    for j in 0 to nz {
+        for i in 0 to nx {
+            hf[j * nx + i] = terrain(-1.0 + 0.1 * (i as f64), -1.0 + 0.1 * (j as f64))
+        }
+    }
+    sbInit(200, 2000, 400, 1)
+    sbSetGravity(0.0, -9.81, 0.0)
+    sbSetStep(0.0005)
+    sbSetContact(2.0e5, 0.1, 0.0)
+    sbSetHeightfield(-1.0, -1.0, 0.1, nx, nz, hf, 0.8)
+    let first: i32 = sbsBlock(4, 4, 4, 0.2, -0.3, 0.4, -0.3, 32.0, 5.0e4, 2.0e4, 40.0, 0.03)
+    let crit: f64 = sbFinalize()
+    let chk: i32 = sbCheckStep(0.0005)
+    printf("stack: %d nodes, critical step %.5f s (bound), check code %d\n", sbNodeCount(), crit, chk)
+    sbSetVelocityDamping(0.5)
+    sbStartLeapfrog()
+    for s in 0 to 8000 {
+        sbStep()
+    }
+    let n: i32 = sbNodeCount()
+    let mut vmax: f64 = 0.0
+    let mut deep: f64 = 0.0
+    for i in 0 to n {
+        let vx: f64 = sbVelX()[i]
+        let vy: f64 = sbVelY()[i]
+        let vz: f64 = sbVelZ()[i]
+        let v: f64 = sqrt(vx * vx + vy * vy + vz * vz)
+        if v > vmax {
+            vmax = v
+        }
+        let d: f64 = terrain(sbPosX()[i], sbPosZ()[i]) + 0.03 - (sbPosY()[i])
+        if d > deep {
+            deep = d
+        }
+    }
+    printf("stack: max speed %.5f m/s, deepest node radius penetration %.5f m\n", vmax, deep)
+    if chk == 0 and vmax < 0.05 and deep < 0.005 {
+        println("PASS soft_stack")
+        return 0
+    }
+    println("FAIL soft_stack")
+    return 1
+}

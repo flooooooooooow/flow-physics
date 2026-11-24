@@ -1,0 +1,107 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.scalar { maxf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_length, vec3_dot, vec3_sub, vec3_scale }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle, quat_rotate }
+import physics.shapes { Shape, shape_sphere, shape_box, shape_capsule, shape_plane, shape_heightfield, hf_set, hf_finalize }
+import physics.world { World, world_new, world_step, world_add_body, world_add_static, world_pos, world_rot, world_lin_vel, world_ang_vel, world_set_material, world_is_sleeping, world_set_lin_vel, world_set_damping }
+
+# A slope that falls toward +x at angle theta, 40 m by 40 m, 1 m cells.
+function slope_terrain(theta: f64) -> Shape {
+    let hf: Shape = shape_heightfield(41, 41, 1.0, -20.0, -20.0)
+    for iz in 0 to 41 {
+        for ix in 0 to 41 {
+            hf_set(hf, ix, iz, -tan(theta) * (-20.0 + (ix as f64)))
+        }
+    }
+    return hf_finalize(hf)
+}
+
+function main() -> i32 {
+    let g: f64 = 9.81
+    let pi: f64 = 3.14159265358979323846
+    let dt: f64 = 1.0 / 240.0
+    let th: f64 = 20.0 * pi / 180.0
+    let n: Vec3 = vec3(sin(th), cos(th), 0.0)
+    let down: Vec3 = vec3(cos(th), -sin(th), 0.0)
+
+    # Sphere rolling down the terrain: a = 5/7 g sin(theta).
+    let mut w: World = world_new(8, 1)
+    let t: i32 = world_add_static(&w, slope_terrain(th), vec3_zero(), quat_identity())
+    world_set_material(&w, t, 0.9, 0.0)
+    let r: f64 = 0.4
+    let start: Vec3 = vec3_scale(n, r)
+    let b: i32 = world_add_body(&w, shape_sphere(r), start, quat_identity(), 5.0)
+    world_set_material(&w, b, 0.9, 0.0)
+    for i in 0 to 360 {
+        world_step(&w, dt)
+    }
+    let tt: f64 = 1.5
+    let s: f64 = vec3_dot(vec3_sub(world_pos(&w, b), start), down)
+    let ar: f64 = 5.0 / 7.0 * g * sin(th)
+    tk_near("sphere on terrain: rolling distance", s, 0.5 * ar * tt * tt, 0.02 * 0.5 * ar * tt * tt)
+    tk_near("sphere on terrain: stays on the surface", vec3_dot(vec3_sub(world_pos(&w, b), start), n), 0.0, 0.01)
+    tk_near("sphere on terrain: no slip", vec3_length(world_ang_vel(&w, b)) * r, vec3_dot(world_lin_vel(&w, b), down), 0.02 * ar * tt)
+
+    # Box on the terrain with friction above and below tan(20 degrees) = 0.364.
+    let q: Quat = quat_from_axis_angle(vec3(0.0, 0.0, 1.0), -th)
+    let mut hold: World = world_new(8, 1)
+    let t2: i32 = world_add_static(&hold, slope_terrain(th), vec3_zero(), quat_identity())
+    world_set_material(&hold, t2, 0.6, 0.0)
+    let b2: i32 = world_add_body(&hold, shape_box(0.5, 0.5, 0.5), vec3_scale(n, 0.5), q, 10.0)
+    world_set_material(&hold, b2, 0.6, 0.0)
+    for i in 0 to 1200 {
+        world_step(&hold, dt)
+    }
+    let moved: f64 = vec3_length(vec3_sub(world_pos(&hold, b2), vec3_scale(n, 0.5)))
+    tk_near("box on terrain holds with friction 0.6", moved, 0.0, 0.01)
+    tk_check("box on terrain sleeps", world_is_sleeping(&hold, b2))
+
+    let mut slide: World = world_new(8, 1)
+    let t3: i32 = world_add_static(&slide, slope_terrain(th), vec3_zero(), quat_identity())
+    world_set_material(&slide, t3, 0.2, 0.0)
+    let b3: i32 = world_add_body(&slide, shape_box(0.5, 0.5, 0.5), vec3_scale(n, 0.5), q, 10.0)
+    world_set_material(&slide, b3, 0.2, 0.0)
+    for i in 0 to 360 {
+        world_step(&slide, dt)
+    }
+    let a3: f64 = g * (sin(th) - 0.2 * cos(th))
+    let s3: f64 = vec3_dot(vec3_sub(world_pos(&slide, b3), vec3_scale(n, 0.5)), down)
+    tk_near("box on terrain slides at g (sin - mu cos)", s3, 0.5 * a3 * tt * tt, 0.04 * 0.5 * a3 * tt * tt)
+
+    # Bumpy terrain: drop a box and a capsule; both come to rest and sleep.
+    let hf: Shape = shape_heightfield(33, 33, 0.5, -8.0, -8.0)
+    for iz in 0 to 33 {
+        for ix in 0 to 33 {
+            hf_set(hf, ix, iz, 0.15 * sin(0.9 * (ix as f64)) * cos(0.7 * (iz as f64)))
+        }
+    }
+    let mut wb: World = world_new(8, 1)
+    world_add_static(&wb, hf_finalize(hf), vec3_zero(), quat_identity())
+    let box: i32 = world_add_body(&wb, shape_box(0.3, 0.2, 0.25), vec3(0.3, 1.5, 0.2), quat_from_axis_angle(vec3(1.0, 0.0, 1.0), 0.4), 5.0)
+    let cap: i32 = world_add_body(&wb, shape_capsule(0.15, 0.3), vec3(-2.0, 1.5, 1.0), quat_from_axis_angle(vec3(0.0, 0.0, 1.0), 1.2), 3.0)
+    world_set_material(&wb, box, 0.8, 0.1)
+    world_set_material(&wb, cap, 0.8, 0.1)
+    # A round body rolling in a dip loses nothing to the contact, so give it
+    # the rolling resistance a real surface would.
+    world_set_damping(&wb, cap, 0.0, 1.0)
+    for i in 0 to 2400 {
+        world_step(&wb, dt)
+    }
+    tk_check("box settles on bumpy terrain", world_is_sleeping(&wb, box))
+    tk_check("capsule settles on bumpy terrain", world_is_sleeping(&wb, cap))
+    tk_check("box is above the terrain", world_pos(&wb, box).y > -0.3 and world_pos(&wb, box).y < 0.6)
+    tk_check("capsule is above the terrain", world_pos(&wb, cap).y > -0.3 and world_pos(&wb, cap).y < 0.6)
+
+    # A capsule laid on a flat floor stays put at height r and sleeps.
+    let mut wf: World = world_new(8, 1)
+    world_add_static(&wf, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    let c: i32 = world_add_body(&wf, shape_capsule(0.25, 0.6), vec3(0.0, 0.4, 0.0), quat_from_axis_angle(vec3(0.0, 0.0, 1.0), pi / 2.0), 2.0)
+    world_set_material(&wf, c, 0.6, 0.0)
+    for i in 0 to 1200 {
+        world_step(&wf, dt)
+    }
+    tk_near("lying capsule rests at its radius", world_pos(&wf, c).y, 0.25, 0.006)
+    tk_near("lying capsule does not roll away", world_pos(&wf, c).x, 0.0, 0.01)
+    tk_check("lying capsule sleeps", world_is_sleeping(&wf, c))
+    return tk_finish()
+}

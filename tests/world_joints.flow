@@ -1,0 +1,127 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.scalar { maxf, minf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_length, vec3_sub, vec3_add, vec3_dot }
+import physics.math.mat3 { mat3_at }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle, quat_rotate }
+import physics.shapes { shape_sphere, shape_box, shape_mass_props, MassProps }
+import physics.world { World, world_new, world_step, world_add_body, world_add_body_mass, world_add_static, world_pos, world_rot, world_lin_vel, world_ang_vel, world_set_lin_vel, world_set_ang_vel, world_set_gravity, world_add_ball_joint, world_add_hinge_joint, world_add_distance_joint, world_add_suspension, world_joint_set_limits, world_joint_set_motor, world_joint_angle, world_joint_slide, world_apply_force, world_kinetic_energy, world_potential_energy }
+
+function main() -> i32 {
+    let pi: f64 = 3.14159265358979323846
+    let g: f64 = 9.81
+    let dt: f64 = 1.0 / 240.0
+
+    # ---- ball joint chain: ten links hang from an anchor and swing
+    let mut w: World = world_new(32, 16)
+    let anchor: i32 = world_add_static(&w, shape_sphere(0.05), vec3(0.0, 10.0, 0.0), quat_identity())
+    let mut ids: array<i32, 10> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut prev: i32 = anchor
+    for i in 0 to 10 {
+        let y: f64 = 10.0 - 0.5 - (i as f64)
+        let link: i32 = world_add_body_mass(&w, shape_box(0.05, 0.5, 0.05), vec3(0.0, y, 0.0), quat_identity(), 1.0)
+        world_add_ball_joint(&w, prev, link, vec3(0.0, 10.0 - (i as f64), 0.0))
+        ids[i] = link
+        prev = link
+    }
+    world_set_lin_vel(&w, ids[9], vec3(3.0, 0.0, 0.0))
+    let mut worst_gap: f64 = 0.0
+    let e0: f64 = world_kinetic_energy(&w) + world_potential_energy(&w)
+    let mut worst_e: f64 = -1.0e30
+    for step in 0 to 1200 {
+        world_step(&w, dt)
+        for i in 0 to 10 {
+            let top: Vec3 = vec3_add(world_pos(&w, ids[i]), quat_rotate(world_rot(&w, ids[i]), vec3(0.0, 0.5, 0.0)))
+            let bottom_prev: Vec3 = if i > 0 { vec3_add(world_pos(&w, ids[i - 1]), quat_rotate(world_rot(&w, ids[i - 1]), vec3(0.0, -0.5, 0.0))) } else { vec3(0.0, 10.0, 0.0) }
+            worst_gap = maxf(worst_gap, vec3_length(vec3_sub(top, bottom_prev)))
+        }
+        worst_e = maxf(worst_e, world_kinetic_energy(&w) + world_potential_energy(&w) - e0)
+    }
+    tk_value("chain: worst joint gap over 5 s", worst_gap)
+    tk_near("chain joints hold", worst_gap, 0.0, 0.002)
+    tk_check("chain energy does not grow", worst_e < 1e-6 * absf(e0) + 0.5)
+
+    # ---- hinge limits: a bar swinging in a [-0.3, 0.3] window
+    let mut wl: World = world_new(8, 4)
+    let an2: i32 = world_add_static(&wl, shape_sphere(0.05), vec3_zero(), quat_identity())
+    let bar: i32 = world_add_body_mass(&wl, shape_box(0.03, 0.5, 0.03), vec3(0.0, -0.5, 0.0), quat_identity(), 1.0)
+    let hj: i32 = world_add_hinge_joint(&wl, an2, bar, vec3_zero(), vec3(0.0, 0.0, 1.0))
+    world_joint_set_limits(&wl, hj, -0.3, 0.3)
+    world_set_ang_vel(&wl, bar, vec3(0.0, 0.0, 6.0))
+    world_set_lin_vel(&wl, bar, vec3(0.0, 0.0, 0.0))
+    let mut lo: f64 = 0.0
+    let mut hi: f64 = 0.0
+    let mut touched: i32 = 0
+    for step in 0 to 1200 {
+        world_step(&wl, dt)
+        let a: f64 = world_joint_angle(&wl, hj)
+        lo = minf(lo, a)
+        hi = maxf(hi, a)
+        if a > 0.29 or a < -0.29 {
+            touched = touched + 1
+        }
+    }
+    tk_value("hinge limit: max angle", hi)
+    tk_value("hinge limit: min angle", lo)
+    tk_check("limit is reached", touched > 5)
+    tk_check("upper limit holds", hi < 0.3 + 0.01)
+    tk_check("lower limit holds", lo > -0.3 - 0.01)
+
+    # ---- hinge motor in zero gravity: a wheel reaches the target speed;
+    # with a torque cap it accelerates at torque / inertia.
+    let mut wm: World = world_new(8, 4)
+    world_set_gravity(&wm, vec3_zero())
+    wm.sleeping_enabled = 0
+    let an3: i32 = world_add_static(&wm, shape_sphere(0.05), vec3_zero(), quat_identity())
+    let wheel: i32 = world_add_body_mass(&wm, shape_box(0.5, 0.5, 0.1), vec3_zero(), quat_identity(), 4.0)
+    let hm: i32 = world_add_hinge_joint(&wm, an3, wheel, vec3_zero(), vec3(0.0, 0.0, 1.0))
+    let mp: MassProps = shape_mass_props(shape_box(0.5, 0.5, 0.1), 4.0 / shape_mass_props(shape_box(0.5, 0.5, 0.1), 1.0).mass)
+    let izz: f64 = mat3_at(mp.inertia, 2, 2)
+    world_joint_set_motor(&wm, hm, 20.0, 2.0)
+    for step in 0 to 120 {
+        world_step(&wm, dt)
+    }
+    let t: f64 = 120.0 * dt
+    tk_near("motor: capped acceleration", world_ang_vel(&wm, wheel).z, 2.0 / izz * t, 0.01 * 2.0 / izz * t)
+    for step in 0 to 1800 {
+        world_step(&wm, dt)
+    }
+    tk_near("motor: reaches target speed", world_ang_vel(&wm, wheel).z, 20.0, 0.01)
+
+    # ---- distance joint: a bob on a rigid 1 m link swings like a pendulum
+    let mut wd: World = world_new(8, 4)
+    let an4: i32 = world_add_static(&wd, shape_sphere(0.05), vec3_zero(), quat_identity())
+    let th0: f64 = 0.05
+    let bobpos: Vec3 = vec3(sin(th0), -cos(th0), 0.0)
+    let bob: i32 = world_add_body_mass(&wd, shape_sphere(0.05), bobpos, quat_identity(), 1.0)
+    world_add_distance_joint(&wd, an4, bob, vec3_zero(), bobpos)
+    let ip: f64 = 1.0 + 0.4 * 0.05 * 0.05
+    let t0: f64 = 2.0 * pi * sqrt(ip / (g * 1.0))
+    let mut prev_a: f64 = th0
+    let mut first: f64 = -1.0
+    let mut last: f64 = 0.0
+    let mut count: i32 = 0
+    let mut worst_len: f64 = 0.0
+    for step in 0 to 3000 {
+        world_step(&wd, dt)
+        let p: Vec3 = world_pos(&wd, bob)
+        let a: f64 = atan2(p.x, -p.y)
+        worst_len = maxf(worst_len, absf(vec3_length(p) - 1.0))
+        let t: f64 = ((step + 1) as f64) * dt
+        if prev_a < 0.0 and a >= 0.0 {
+            let tc: f64 = t - dt * a / (a - prev_a)
+            if first < 0.0 {
+                first = tc
+            } else {
+                last = tc
+                count = count + 1
+            }
+        }
+        prev_a = a
+    }
+    tk_near("distance joint: length", worst_len, 0.0, 1e-3)
+    tk_check("distance joint: periods seen", count >= 5)
+    tk_near("distance joint: period", (last - first) / (count as f64), t0 * (1.0 + th0 * th0 / 16.0), 0.005 * t0)
+
+
+    return tk_finish()
+}

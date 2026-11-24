@@ -1,0 +1,86 @@
+# @module softbody.sbshapes
+# Lattice blocks and bars for tests and examples. A block is a regular grid of nodes. Every grid
+# cell holds the edge beams, the face diagonals and the space diagonals that are inside the grid,
+# so the block resists shear. The outer faces are covered with collision triangles whose normals
+# point out of the block.
+
+import softbody.sbworld { sbAddNode, sbAddBeam, sbAddTri, sbSetNodeFlag, sbNodeCount, sbSetNodeRadius, sbBeamSetPlastic, sbSetNodeFriction, SB_COLLIDER, SB_TRI_COLLIDE, SB_TRI_AERO }
+
+function sbsIdx(base: i32, nx: i32, ny: i32, nz: i32, i: i32, j: i32, k: i32) -> i32 {
+    return base + (i * ny + j) * nz + k
+}
+
+function sbsQuad(a: i32, b: i32, c: i32, d: i32, flags: i32) -> void {
+    let t0: i32 = sbAddTri(a, b, c, flags)
+    let t1: i32 = sbAddTri(a, c, d, flags)
+}
+
+# Builds an nx by ny by nz block of nodes with spacing h and its lower corner at (x0, y0, z0).
+# mass is the total mass, k the edge stiffness (diagonals use diagK), c the beam damping.
+# Returns the index of the first node. Nodes are numbered (i * ny + j) * nz + k from there.
+export function sbsBlock(nx: i32, ny: i32, nz: i32, h: f64, x0: f64, y0: f64, z0: f64, mass: f64, k: f64, diagK: f64, c: f64, radius: f64) -> i32 {
+    let n: i32 = nx * ny * nz
+    let sbsDi: array<i32, 13> = [1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1]
+    let sbsDj: array<i32, 13> = [0, 1, 0, 1, -1, 0, 0, 1, 1, 1, 1, -1, -1]
+    let sbsDk: array<i32, 13> = [0, 0, 1, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1]
+    let first: i32 = sbNodeCount()
+    for i in 0 to nx {
+        for j in 0 to ny {
+            for kk in 0 to nz {
+                let id: i32 = sbAddNode(x0 + (i as f64) * h, y0 + (j as f64) * h, z0 + (kk as f64) * h, mass / (n as f64))
+                sbSetNodeFlag(id, SB_COLLIDER)
+                sbSetNodeRadius(id, radius)
+            }
+        }
+    }
+    for i in 0 to nx {
+        for j in 0 to ny {
+            for kk in 0 to nz {
+                let a: i32 = sbsIdx(first, nx, ny, nz, i, j, kk)
+                for o in 0 to 13 {
+                    let di: i32 = sbsDi[o]
+                    let dj: i32 = sbsDj[o]
+                    let dk: i32 = sbsDk[o]
+                    let mut kind: i32 = 0
+                    if o >= 3 {
+                        kind = 1
+                    }
+                    let ii: i32 = i + di
+                    let jj: i32 = j + dj
+                    let kz: i32 = kk + dk
+                    if ii < nx and jj >= 0 and jj < ny and kz >= 0 and kz < nz {
+                        let bb: i32 = sbsIdx(first, nx, ny, nz, ii, jj, kz)
+                        let mut kb: f64 = k
+                        if kind > 0 {
+                            kb = diagK
+                        }
+                        let id: i32 = sbAddBeam(a, bb, kb, c)
+                    }
+                }
+            }
+        }
+    }
+    let f: i32 = SB_TRI_COLLIDE | SB_TRI_AERO
+    # faces x = min and x = max, first axis y, second axis z (y cross z is +x)
+    for j in 0 to ny - 1 {
+        for kk in 0 to nz - 1 {
+            sbsQuad(sbsIdx(first, nx, ny, nz, nx - 1, j, kk), sbsIdx(first, nx, ny, nz, nx - 1, j + 1, kk), sbsIdx(first, nx, ny, nz, nx - 1, j + 1, kk + 1), sbsIdx(first, nx, ny, nz, nx - 1, j, kk + 1), f)
+            sbsQuad(sbsIdx(first, nx, ny, nz, 0, j, kk), sbsIdx(first, nx, ny, nz, 0, j, kk + 1), sbsIdx(first, nx, ny, nz, 0, j + 1, kk + 1), sbsIdx(first, nx, ny, nz, 0, j + 1, kk), f)
+        }
+    }
+    # faces y: first axis z, second axis x (z cross x is +y)
+    for kk in 0 to nz - 1 {
+        for i in 0 to nx - 1 {
+            sbsQuad(sbsIdx(first, nx, ny, nz, i, ny - 1, kk), sbsIdx(first, nx, ny, nz, i, ny - 1, kk + 1), sbsIdx(first, nx, ny, nz, i + 1, ny - 1, kk + 1), sbsIdx(first, nx, ny, nz, i + 1, ny - 1, kk), f)
+            sbsQuad(sbsIdx(first, nx, ny, nz, i, 0, kk), sbsIdx(first, nx, ny, nz, i + 1, 0, kk), sbsIdx(first, nx, ny, nz, i + 1, 0, kk + 1), sbsIdx(first, nx, ny, nz, i, 0, kk + 1), f)
+        }
+    }
+    # faces z: first axis x, second axis y (x cross y is +z)
+    for i in 0 to nx - 1 {
+        for j in 0 to ny - 1 {
+            sbsQuad(sbsIdx(first, nx, ny, nz, i, j, nz - 1), sbsIdx(first, nx, ny, nz, i + 1, j, nz - 1), sbsIdx(first, nx, ny, nz, i + 1, j + 1, nz - 1), sbsIdx(first, nx, ny, nz, i, j + 1, nz - 1), f)
+            sbsQuad(sbsIdx(first, nx, ny, nz, i, j, 0), sbsIdx(first, nx, ny, nz, i, j + 1, 0), sbsIdx(first, nx, ny, nz, i + 1, j + 1, 0), sbsIdx(first, nx, ny, nz, i + 1, j, 0), f)
+        }
+    }
+    return first
+}

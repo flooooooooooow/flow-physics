@@ -1,0 +1,54 @@
+# Step rate of the procedural sedan for several thread counts. Not a pass or fail test.
+#
+#   flow run tests/softbody/soft_bench.flow
+#
+# For each thread count the car is built, settled for 0.5 s and then 2000 steps (1 s of
+# simulated time) are timed with a wall clock, five times, and the best time is kept. The impact case times the 600 steps of the
+# frontal crash. Real time at 2000 Hz needs 0.5 ms per step or less. The machine may be loaded
+# by other jobs, so the load average is worth noting next to the numbers.
+
+import softbody.sbworld { sbStep, sbNowMs, sbSetThreads, sbNodeCount, sbBeamCount, sbShutdown, sbSetVelocityDamping }
+import softbody.sbcar { sbCarDefaults, SbCarParams }
+import softbody.sbcrash { sbCrashBuild, sbCrashSettle, sbCrashRun, sbCrashRep }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function rest(threads: i32) -> void {
+    let p: ptr<SbCarParams> = sbCarDefaults()
+    let nn: i32 = sbCrashBuild(p, threads)
+    let v: f64 = sbCrashSettle(0.5, 3.0)
+    let mut ms: f64 = 1.0e9
+    for r in 0 to 5 {
+        let t0: f64 = sbNowMs()
+        for s in 0 to 2000 {
+            sbStep()
+        }
+        let m: f64 = (sbNowMs() - t0) / 2000.0
+        if m < ms {
+            ms = m
+        }
+    }
+    printf("bench: car at rest, %d threads (best of 5): %.4f ms per step, %.0f steps per second, %.2f times real time at 2000 Hz\n", threads, ms, 1000.0 / ms, (1000.0 / ms) / 2000.0)
+    sbShutdown()
+}
+
+function impact(threads: i32) -> void {
+    let p: ptr<SbCarParams> = sbCarDefaults()
+    let rc: i32 = sbCrashRun(p, 15.556, threads, 0.30, "build/soft_bench_unused.csv", false)
+    let ms: f64 = 1000.0 * sbCrashRep(20) / sbCrashRep(19)
+    printf("bench: crash impact, %d threads: %.4f ms per step (includes the energy ledger and sensors), %.2f times real time\n", threads, ms, (1000.0 / ms) / 2000.0)
+    sbShutdown()
+}
+
+function main() -> i32 {
+    let ts: array<i32, 5> = [1, 2, 4, 8, 14]
+    for q in 0 to 5 {
+        rest(ts[q])
+    }
+    for q in 0 to 5 {
+        impact(ts[q])
+    }
+    return 0
+}

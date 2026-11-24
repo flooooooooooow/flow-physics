@@ -1,0 +1,48 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.vec3 { Vec3, vec3, vec3_zero }
+import physics.math.quat { quat_identity }
+import physics.shapes { shape_sphere, shape_plane }
+import physics.world { World, world_new, world_step, world_add_body, world_add_static, world_pos, world_lin_vel, world_set_material, world_is_sleeping }
+
+# Drop a ball from rest with its lowest point at height h0. After each
+# bounce with restitution e the apex above the floor is h0 * e^(2n).
+function drop(e: f64, dt: f64, h0: f64, bounces: i32, tol: f64, label: string) -> void {
+    let r: f64 = 0.5
+    let mut w: World = world_new(8, 4)
+    world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    let b: i32 = world_add_body(&w, shape_sphere(r), vec3(0.0, h0 + r, 0.0), quat_identity(), 1.0)
+    world_set_material(&w, b, 0.5, e)
+    let mut prev_vy: f64 = 0.0
+    let mut seen: i32 = 0
+    let mut want: f64 = h0
+    let mut worst: f64 = 0.0
+    let steps: i32 = (60.0 / dt) as i32
+    for i in 0 to steps {
+        world_step(&w, dt)
+        let vy: f64 = world_lin_vel(&w, b).y
+        if prev_vy > 0.0 and vy <= 0.0 and seen < bounces {
+            seen = seen + 1
+            want = want * e * e
+            let got: f64 = world_pos(&w, b).y - r
+            let rel: f64 = (got - want) / want
+            let arel: f64 = if rel < 0.0 { -rel } else { rel }
+            if arel > worst {
+                worst = arel
+            }
+        }
+        prev_vy = vy
+    }
+    tk_value(label, worst)
+    tk_check("all bounces seen", seen == bounces)
+    tk_near(label, worst, 0.0, tol)
+    # The ball ends at rest on the floor.
+    tk_near("rests at floor", world_pos(&w, b).y, r, 0.006)
+    tk_check("sleeps", world_is_sleeping(&w, b))
+}
+
+function main() -> i32 {
+    drop(0.8, 1.0 / 240.0, 4.0, 3, 0.04, "e=0.8 apex error")
+    drop(0.5, 1.0 / 240.0, 4.0, 3, 0.02, "e=0.5 apex error")
+    drop(0.5, 1.0 / 120.0, 4.0, 3, 0.07, "e=0.5 apex error at 120 Hz")
+    return tk_finish()
+}

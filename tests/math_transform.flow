@@ -1,0 +1,78 @@
+import physics.testkit { tk_near, tk_finish, tk_seed, tk_rand_range }
+import physics.math.scalar { maxf }
+import physics.math.vec3 { Vec3, vec3, vec3_length, vec3_sub, vec3_dot }
+import physics.math.mat3 { Mat3, mat3_rows, mat3_diag, mat3_max_diff, mat3_trace, mat3_det, mat3_mul_vec, mat3_scale, mat3_identity, mat3_at }
+import physics.math.quat { Quat, quat, quat_normalize, quat_from_axis_angle, quat_to_mat3, quat_dot }
+import physics.math.transform { Transform, transform, transform_identity, transform_apply, transform_apply_dir, transform_inv_apply, transform_compose, transform_inverse }
+import physics.math.inertia { inertia_world, inertia_parallel_axis, rotational_energy, angular_momentum }
+
+function rand_vec() -> Vec3 {
+    return vec3(tk_rand_range(-4.0, 4.0), tk_rand_range(-4.0, 4.0), tk_rand_range(-4.0, 4.0))
+}
+
+function rand_t() -> Transform {
+    let q: Quat = quat_normalize(quat(tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0)))
+    return transform(rand_vec(), q)
+}
+
+function main() -> i32 {
+    tk_seed(31)
+    let pi: f64 = 3.14159265358979323846
+    # Closed form: 90 degrees about z then translate by (1, 0, 0).
+    let t: Transform = transform(vec3(1.0, 0.0, 0.0), quat_from_axis_angle(vec3(0.0, 0.0, 1.0), pi / 2.0))
+    let p: Vec3 = transform_apply(t, vec3(1.0, 0.0, 0.0))
+    tk_near("apply x", p.x, 1.0, 1e-15)
+    tk_near("apply y", p.y, 1.0, 1e-15)
+    let d: Vec3 = transform_apply_dir(t, vec3(1.0, 0.0, 0.0))
+    tk_near("dir ignores translation", d.x, 0.0, 1e-15)
+
+    let mut worst_comp: f64 = 0.0
+    let mut worst_inv: f64 = 0.0
+    let mut worst_idn: f64 = 0.0
+    let mut worst_dist: f64 = 0.0
+    for i in 0 to 300 {
+        let a: Transform = rand_t()
+        let b: Transform = rand_t()
+        let x: Vec3 = rand_vec()
+        let y: Vec3 = rand_vec()
+        let seq: Vec3 = transform_apply(a, transform_apply(b, x))
+        let one: Vec3 = transform_apply(transform_compose(a, b), x)
+        worst_comp = maxf(worst_comp, vec3_length(vec3_sub(seq, one)))
+        worst_inv = maxf(worst_inv, vec3_length(vec3_sub(transform_inv_apply(a, transform_apply(a, x)), x)))
+        let ai: Transform = transform_inverse(a)
+        let id: Transform = transform_compose(ai, a)
+        worst_idn = maxf(worst_idn, vec3_length(id.pos) + (1.0 - (if id.rot.w < 0.0 { -id.rot.w } else { id.rot.w })))
+        # rigid transforms preserve distances
+        let d0: f64 = vec3_length(vec3_sub(x, y))
+        let d1: f64 = vec3_length(vec3_sub(transform_apply(a, x), transform_apply(a, y)))
+        worst_dist = maxf(worst_dist, if d1 > d0 { d1 - d0 } else { d0 - d1 })
+    }
+    tk_near("compose equals sequential apply", worst_comp, 0.0, 1e-13)
+    tk_near("inv_apply undoes apply", worst_inv, 0.0, 1e-13)
+    tk_near("inverse composes to identity", worst_idn, 0.0, 1e-13)
+    tk_near("distance preserved", worst_dist, 0.0, 1e-13)
+
+    # Inertia: a diagonal tensor turned 90 degrees about z swaps Ixx and Iyy.
+    let il: Mat3 = mat3_diag(1.0, 2.0, 3.0)
+    let iw: Mat3 = inertia_world(quat_from_axis_angle(vec3(0.0, 0.0, 1.0), pi / 2.0), il)
+    tk_near("swap xx", mat3_at(iw, 0, 0), 2.0, 1e-15)
+    tk_near("swap yy", mat3_at(iw, 1, 1), 1.0, 1e-15)
+    tk_near("zz unchanged", mat3_at(iw, 2, 2), 3.0, 1e-15)
+
+    # Parallel axis: solid sphere, I = 2/5 m r^2, displaced by d along x.
+    let m: f64 = 3.0
+    let r: f64 = 0.5
+    let isph: f64 = 0.4 * m * r * r
+    let ip: Mat3 = inertia_parallel_axis(mat3_diag(isph, isph, isph), m, vec3(2.0, 0.0, 0.0))
+    tk_near("parallel axis along d", mat3_at(ip, 0, 0), isph, 1e-15)
+    tk_near("parallel axis across d", mat3_at(ip, 1, 1), isph + m * 4.0, 1e-14)
+    tk_near("parallel axis off diagonal", mat3_at(ip, 0, 1), 0.0, 1e-15)
+    let ip2: Mat3 = inertia_parallel_axis(mat3_diag(isph, isph, isph), m, vec3(1.0, 1.0, 0.0))
+    tk_near("parallel axis xy product", mat3_at(ip2, 0, 1), -m, 1e-14)
+
+    # Energy and momentum consistency: 2 T = w . L.
+    let w: Vec3 = vec3(0.5, -1.0, 2.0)
+    let lw: Vec3 = angular_momentum(iw, w)
+    tk_near("2T = w.L", 2.0 * rotational_energy(iw, w), vec3_dot(w, lw), 1e-14)
+    return tk_finish()
+}

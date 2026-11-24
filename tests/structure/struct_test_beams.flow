@@ -1,0 +1,173 @@
+# Beam, frame and truss validation against closed forms.
+import structure.struct_fem { struct_pi, struct_f64s, struct_check_rel, struct_check_range, struct_check, struct_finish, struct_line, struct_num }
+import structure.struct_fem { StructModel, struct_model_new, struct_add_node, struct_add_frame, struct_add_truss, struct_fix, struct_fix_all, struct_fix_planar_xy, struct_load, struct_udl, struct_solve_static, struct_modes, struct_buckling, struct_reactions, struct_axial_forces, struct_nfree, struct_bandwidth, struct_elem_forces }
+
+# Steel, circular solid section of diameter d.
+function steel_e() -> f64 {
+    return 210.0e9
+}
+
+function steel_g() -> f64 {
+    return 80.0e9
+}
+
+# Straight beam along x from node 0 to node n, element count n. Returns the model with no
+# supports. Section: diameter d (solid), density 7850.
+function beam(n: i32, len: f64, d: f64, kind: i32) -> StructModel {
+    let m: StructModel = struct_model_new(n + 2, n + 2, 4)
+    let a: f64 = struct_pi() * d * d / 4.0
+    let i2: f64 = struct_pi() * d * d * d * d / 64.0
+    for k in 0 to (n + 1) {
+        struct_add_node(m, len * (k as f64) / (n as f64), 0.0, 0.0)
+    }
+    for k in 0 to n {
+        struct_add_frame(m, k, k + 1, steel_e(), steel_g(), a, i2, i2, 2.0 * i2, 7850.0, 0.0, 0.0, 1.0, kind, 0.9)
+    }
+    return m
+}
+
+function main() -> i32 {
+    let len: f64 = 1.0
+    let d: f64 = 0.05
+    let ee: f64 = steel_e()
+    let ii: f64 = struct_pi() * d * d * d * d / 64.0
+    let aa: f64 = struct_pi() * d * d / 4.0
+
+    struct_line("== Cantilever, end load P = 1 kN (Euler-Bernoulli, tip deflection P L^3 / 3 E I, tip slope P L^2 / 2 E I)")
+    let c1: StructModel = beam(1, len, d, 0)
+    struct_fix_all(c1, 0)
+    struct_load(c1, 1, 2, -1000.0)
+    struct_solve_static(c1)
+    struct_check_rel("tip deflection, 1 element (cubic Hermite is exact)", c1.u[6 + 2], -1000.0 * len * len * len / (3.0 * ee * ii), 1.0e-8)
+    struct_check_rel("tip slope, 1 element", c1.u[6 + 4], 1000.0 * len * len / (2.0 * ee * ii), 1.0e-8)
+    let c8: StructModel = beam(8, len, d, 0)
+    struct_fix_all(c8, 0)
+    struct_load(c8, 8, 2, -1000.0)
+    struct_solve_static(c8)
+    struct_check_rel("tip deflection, 8 elements", c8.u[6 * 8 + 2], -1000.0 * len * len * len / (3.0 * ee * ii), 1.0e-8)
+    let r: ptr<f64> = struct_f64s(6 * 10)
+    struct_reactions(c8, r)
+    struct_check_rel("root shear reaction equals the load", r[2], 1000.0, 1.0e-8)
+    struct_check_rel("root moment reaction equals P L", r[4], -1000.0 * len, 1.0e-8)
+
+    struct_line("== Timoshenko cantilever, stubby beam L/d = 3: tip deflection P L^3 / 3 E I + P L / (kappa G A)")
+    let ts: StructModel = beam(4, 0.15, d, 1)
+    struct_fix_all(ts, 0)
+    struct_load(ts, 4, 2, -1000.0)
+    struct_solve_static(ts)
+    let lt: f64 = 0.15
+    let want: f64 = 1000.0 * lt * lt * lt / (3.0 * ee * ii) + 1000.0 * lt / (0.9 * steel_g() * aa)
+    struct_check_rel("Timoshenko tip deflection (closed form, Timoshenko and Gere)", -ts.u[6 * 4 + 2], want, 1.0e-6)
+    let eb: StructModel = beam(4, 0.15, d, 0)
+    struct_fix_all(eb, 0)
+    struct_load(eb, 4, 2, -1000.0)
+    struct_solve_static(eb)
+    struct_num("shear share of the deflection (percent)", 100.0 * (1.0 - (-eb.u[6 * 4 + 2]) / (-ts.u[6 * 4 + 2])))
+    struct_check("Timoshenko deflects more than Euler-Bernoulli", -ts.u[6 * 4 + 2] > -eb.u[6 * 4 + 2])
+
+    struct_line("== Simply supported beam, uniform load q = 2 kN/m, midspan deflection 5 q L^4 / 384 E I")
+    let ss: StructModel = beam(8, len, d, 0)
+    struct_fix(ss, 0, 0)
+    struct_fix(ss, 0, 1)
+    struct_fix(ss, 0, 2)
+    struct_fix(ss, 0, 3)
+    struct_fix(ss, 8, 1)
+    struct_fix(ss, 8, 2)
+    for k in 0 to 8 {
+        struct_udl(ss, k, -2000.0, 0.0)
+    }
+    struct_solve_static(ss)
+    struct_check_rel("midspan deflection", -ss.u[6 * 4 + 2], 5.0 * 2000.0 * len * len * len * len / (384.0 * ee * ii), 1.0e-6)
+    struct_check_rel("end slope q L^3 / 24 E I", ss.u[4], 2000.0 * len * len * len / (24.0 * ee * ii), 1.0e-6)
+
+    struct_line("== Torsion of a shaft, T L / (G J)")
+    let sh: StructModel = beam(4, 0.8, d, 0)
+    struct_fix_all(sh, 0)
+    struct_load(sh, 4, 3, 500.0)
+    struct_solve_static(sh)
+    let jp: f64 = struct_pi() * d * d * d * d / 32.0
+    struct_check_rel("twist at the free end", sh.u[6 * 4 + 3], 500.0 * 0.8 / (steel_g() * jp), 1.0e-8)
+
+    struct_line("== Euler buckling")
+    let pp: StructModel = beam(8, len, 0.02, 0)
+    struct_fix(pp, 0, 0)
+    struct_fix(pp, 0, 1)
+    struct_fix(pp, 0, 2)
+    struct_fix(pp, 0, 3)
+    struct_fix(pp, 8, 1)
+    struct_fix(pp, 8, 2)
+    let n_ref: ptr<f64> = struct_f64s(8)
+    for k in 0 to 8 {
+        n_ref[k] = -1.0
+    }
+    let lam: ptr<f64> = struct_f64s(3)
+    let phi: ptr<f64> = struct_f64s(3 * 8 * 6)
+    let i20: f64 = struct_pi() * 0.02 * 0.02 * 0.02 * 0.02 / 64.0
+    let it: i32 = struct_buckling(pp, n_ref, 2, lam, phi)
+    struct_num("subspace iterations", it as f64)
+    struct_check_rel("pinned-pinned, P_cr = pi^2 E I / L^2", lam[0], struct_pi() * struct_pi() * ee * i20 / (len * len), 0.1)
+    let cc: StructModel = beam(8, len, 0.02, 0)
+    struct_fix_all(cc, 0)
+    let it2: i32 = struct_buckling(cc, n_ref, 2, lam, phi)
+    struct_check_rel("cantilever, P_cr = pi^2 E I / (4 L^2)", lam[0], struct_pi() * struct_pi() * ee * i20 / (4.0 * len * len), 0.1)
+
+    struct_line("== Natural frequencies of a cantilever, f_n = (beta_n L)^2 / (2 pi) sqrt(E I / (rho A L^4))")
+    struct_line("(each bending mode appears twice, one per plane)")
+    let betas: ptr<f64> = struct_f64s(3)
+    betas[0] = 1.8751040687
+    betas[1] = 4.6940911330
+    betas[2] = 7.8547574382
+    let hz: ptr<f64> = struct_f64s(8)
+    let phi2: ptr<f64> = struct_f64s(8 * 20 * 6)
+    let fm: StructModel = beam(20, len, d, 0)
+    struct_fix_all(fm, 0)
+    let it3: i32 = struct_modes(fm, 6, hz, phi2)
+    struct_num("iterations", it3 as f64)
+    for n in 0 to 3 {
+        let bl: f64 = betas[n]
+        let fref: f64 = bl * bl / (2.0 * struct_pi()) * sqrt(ee * ii / (7850.0 * aa * len * len * len * len))
+        struct_check_rel("cantilever bending mode vs formula", hz[2 * n], fref, if n == 0 { 0.01 } else { 0.5 })
+        struct_check_rel("  second plane is degenerate", hz[2 * n + 1], hz[2 * n], 1.0e-6)
+    }
+    struct_line("== Simply supported beam, f_n = (n pi)^2 / (2 pi) sqrt(E I / (rho A L^4)); torsion mode sqrt(G/rho)/(4 L) with one end free")
+    let sp: StructModel = beam(20, len, d, 0)
+    struct_fix(sp, 0, 0)
+    struct_fix(sp, 0, 1)
+    struct_fix(sp, 0, 2)
+    struct_fix(sp, 0, 3)
+    struct_fix(sp, 20, 1)
+    struct_fix(sp, 20, 2)
+    struct_modes(sp, 6, hz, phi2)
+    for n in 0 to 2 {
+        let np: f64 = ((n + 1) as f64) * struct_pi()
+        let fref: f64 = np * np / (2.0 * struct_pi()) * sqrt(ee * ii / (7850.0 * aa * len * len * len * len))
+        struct_check_rel("simply supported bending mode vs formula", hz[2 * n], fref, if n == 0 { 0.01 } else { 0.5 })
+    }
+    struct_check_rel("first torsion mode", hz[4], sqrt(steel_g() / 7850.0) / (4.0 * len), 0.1)
+    struct_check_rel("third bending mode", hz[5], 9.0 * struct_pi() * struct_pi() / (2.0 * struct_pi()) * sqrt(ee * ii / (7850.0 * aa * len * len * len * len)), 1.0)
+    struct_line("== Mode frequency convergence with element count (cantilever mode 1)")
+    let mut prev_err: f64 = 1.0
+    let fexact: f64 = betas[0] * betas[0] / (2.0 * struct_pi()) * sqrt(ee * ii / (7850.0 * aa * len * len * len * len))
+    let mut ne: i32 = 2
+    while ne <= 16 {
+        let cm: StructModel = beam(ne, len, d, 0)
+        struct_fix_all(cm, 0)
+        struct_modes(cm, 2, hz, phi2)
+        let err: f64 = (hz[0] - fexact) / fexact
+        struct_num("  elements", ne as f64)
+        struct_num("  relative error", err)
+        if ne > 2 {
+            struct_check("  error shrinks at least 8 times per doubling (h^4 rate expected)", struct_abs_local(err) * 8.0 < struct_abs_local(prev_err))
+        }
+        prev_err = err
+        ne = ne * 2
+    }
+    return struct_finish()
+}
+
+function struct_abs_local(x: f64) -> f64 {
+    if x < 0.0 {
+        return -x
+    }
+    return x
+}

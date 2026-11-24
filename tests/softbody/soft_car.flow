@@ -1,0 +1,49 @@
+# The procedural sedan has the requested mass, centre of gravity and yaw inertia.
+#
+# The generator is asked for 1500 kg, 58 percent of the weight on the front axle, a centre of
+# gravity 0.55 m above the ground and a yaw radius of gyration of 1.3 m (yaw inertia 2535 kg m^2).
+# The test builds the car and checks node and beam counts, that mass matches within 0.01 percent,
+# the centre of gravity within 1 cm in x and y and 1 mm in z, the yaw inertia within 2 percent,
+# a converged weight solve, a lightest node of at least 0.6 kg, and the step check at 0.0005 s.
+# Roll and pitch inertia follow from the geometry and are printed without a target.
+
+import softbody.sbworld { sbInit, sbFinalize, sbCheckStep, sbCritDt, sbCritDtEstimate, sbNodeCount, sbBeamCount, sbTriCount, sbShutdown }
+import softbody.sbcar { sbCarDefaults, sbCarBuild, sbCarReport }
+
+extern {
+    function printf(fmt: string, ...) -> i32
+}
+
+function main() -> i32 {
+    sbInit(2600, 26000, 3000, 1)
+    let p = sbCarDefaults()
+    let rc: i32 = sbCarBuild(p, 0)
+    let crit: f64 = sbFinalize()
+    let chk: i32 = sbCheckStep(0.0005)
+    let m: f64 = sbCarReport(0)
+    let xt: f64 = 0.5 * 2.7 - (1.0 - 0.58) * 2.7
+    printf("car: %d nodes, %d beams, %d triangles, build code %d\n", sbNodeCount(), sbBeamCount(), sbTriCount(), rc)
+    printf("car: mass %.4f kg, centre of gravity (%.4f, %.4f, %.5f) target (%.4f, 0.5500, 0)\n", m, sbCarReport(1), sbCarReport(2), sbCarReport(3), xt)
+    printf("car: inertia x %.1f y %.1f z %.1f kg m^2, yaw target 2535.0, lightest node %.3f kg, weight residual %.2e\n", sbCarReport(4), sbCarReport(5), sbCarReport(6), sbCarReport(10), sbCarReport(11))
+    printf("car: critical step %.6f s (bound) %.6f s (estimate), check code %d\n", crit, sbCritDtEstimate(), chk)
+    let mut ok: bool = rc == 0 and sbNodeCount() > 1000 and sbBeamCount() > 5000 and chk == 0
+    if m > 1500.0 * 1.0001 or m < 1500.0 * 0.9999 {
+        ok = false
+    }
+    let dx: f64 = sbCarReport(1) - xt
+    let dy: f64 = sbCarReport(2) - 0.55
+    if dx > 0.01 or dx < -0.01 or dy > 0.01 or dy < -0.01 or sbCarReport(3) > 0.001 or sbCarReport(3) < -0.001 {
+        ok = false
+    }
+    let ez: f64 = (sbCarReport(5) - 2535.0) / 2535.0
+    printf("car: yaw inertia error %.3f percent\n", 100.0 * ez)
+    if ez > 0.02 or ez < -0.02 or sbCarReport(11) > 1.0e-9 or sbCarReport(10) < 0.6 {
+        ok = false
+    }
+    if ok {
+        println("PASS soft_car")
+        return 0
+    }
+    println("FAIL soft_car")
+    return 1
+}

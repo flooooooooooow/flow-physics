@@ -1,0 +1,37 @@
+# @module physics.math.inertia
+# Inertia tensor transforms.
+
+import physics.math.vec3 { Vec3, vec3_dot, vec3_length2 }
+import physics.math.mat3 { Mat3, mat3_identity, mat3_scale, mat3_outer, mat3_add, mat3_similarity, mat3_inverse, mat3_mul_vec }
+import physics.math.quat { Quat, quat_to_mat3 }
+
+# World-frame inertia of a body with local tensor `inertia_local` and
+# orientation q: R I R^T.
+export function inertia_world(q: Quat, inertia_local: Mat3) -> Mat3 {
+    return mat3_similarity(quat_to_mat3(q), inertia_local)
+}
+
+# World-frame inverse inertia from the local inverse tensor.
+export function inv_inertia_world(q: Quat, inv_inertia_local: Mat3) -> Mat3 {
+    return mat3_similarity(quat_to_mat3(q), inv_inertia_local)
+}
+
+# Parallel axis theorem: tensor about a point displaced by d from the centre
+# of mass, I + m (|d|^2 E - d d^T).
+export function inertia_parallel_axis(inertia_cm: Mat3, mass: f64, d: Vec3) -> Mat3 {
+    let shift: Mat3 = mat3_add(
+        mat3_scale(mat3_identity(), vec3_length2(d)),
+        mat3_scale(mat3_outer(d, d), -1.0)
+    )
+    return mat3_add(inertia_cm, mat3_scale(shift, mass))
+}
+
+# Angular momentum I w.
+export function angular_momentum(inertia: Mat3, w: Vec3) -> Vec3 {
+    return mat3_mul_vec(inertia, w)
+}
+
+# Rotational kinetic energy 0.5 w . I w.
+export function rotational_energy(inertia: Mat3, w: Vec3) -> f64 {
+    return 0.5 * vec3_dot(w, mat3_mul_vec(inertia, w))
+}

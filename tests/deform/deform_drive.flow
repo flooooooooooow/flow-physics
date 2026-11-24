@@ -1,0 +1,56 @@
+# The shell stays on the chassis in a long drive with no impacts. For 20 s of simulated driving the chassis accelerates
+# in a mix of braking (to 1 g), cornering (to 0.8 g) and a 12 Hz ride vibration (0.5 g), and the shell is stepped on
+# every call (sleep disabled). Bounds: no shell node moves more than 0.5 mm (the dead band of the skin) from its rest position, the node movement
+# between two frames (16.7 ms) is under 0.15 mm (no jitter), no plastic work, no anchor offset, no damage.
+import physics.meshio { ObjMesh, objLoad }
+import deform.defmesh { DefMesh, defMeshFromObj }
+import deform.defshell { DefModel, defParamsDefault, defBuild, defStep, defSetFrameAccel, defSetAlways, defDisplacement, defCrushEnergy, defTotalDamage }
+
+extern { function printf(fmt: string, ...) -> i32
+         function calloc(n: i64, size: i64) -> ptr<void> }
+
+function main() -> i32 {
+    let o: ObjMesh = objLoad("assets/vehicles/chrono_audi/derived/audi_body_lod1.obj", 16384)
+    let m: DefMesh = defMeshFromObj(o)
+    let d: DefModel = defBuild(m, defParamsDefault())
+    defSetAlways(d, true)
+    let u: ptr<f64> = calloc(3, 8) as ptr<f64>
+    let prev: ptr<f64> = calloc((d.nShell * 3) as i64, 8) as ptr<f64>
+    let dt: f64 = 1.0 / 60.0
+    let mut maxd: f64 = 0.0
+    let mut maxj: f64 = 0.0
+    for f in 0 to 1200 {
+        let t: f64 = (f as f64) * dt
+        let brake: f64 = 9.81 * sin(t * 0.7)
+        let lat: f64 = 7.8 * sin(t * 1.3 + 1.0)
+        let vib: f64 = 4.9 * sin(t * 75.4)
+        defSetFrameAccel(d, brake, 0.0 - 9.81 + vib, lat)
+        defStep(d, dt)
+        for i in 0 to d.nShell {
+            defDisplacement(d, i, u)
+            let r: f64 = sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2])
+            if r > maxd {
+                maxd = r
+            }
+            if f > 0 {
+                let jx: f64 = u[0] - prev[i * 3]
+                let jy: f64 = u[1] - prev[i * 3 + 1]
+                let jz: f64 = u[2] - prev[i * 3 + 2]
+                let j: f64 = sqrt(jx * jx + jy * jy + jz * jz)
+                if j > maxj {
+                    maxj = j
+                }
+            }
+            prev[i * 3] = u[0]
+            prev[i * 3 + 1] = u[1]
+            prev[i * 3 + 2] = u[2]
+        }
+    }
+    printf("20 s drive, shell stepped every frame: largest displacement %.1f micrometres, largest frame to frame movement %.1f micrometres, plastic work %.3f J, damage %.3f percent\n", maxd * 1.0e6, maxj * 1.0e6, defCrushEnergy(d), defTotalDamage(d))
+    if maxd > 5.0e-4 or maxj > 1.5e-4 or defCrushEnergy(d) > 0.0 or defTotalDamage(d) > 0.0 {
+        println("FAIL deform_drive")
+        return 1
+    }
+    println("PASS deform_drive")
+    return 0
+}

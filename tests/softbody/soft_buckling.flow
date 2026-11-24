@@ -1,0 +1,93 @@
+# Euler buckling of a lattice column.
+#
+# A column of 2 x 2 x 21 nodes (spacing 0.1 m, length L = 2 m) is clamped at the base and loaded
+# axially at the tip. The bending stiffness EI of the lattice is not assumed. It is measured
+# first by applying a lateral tip force F and reading the tip deflection d of the cantilever,
+# EI = F L^3 / (3 d) (Gere and Goodno, Mechanics of Materials, tip-loaded cantilever). That
+# value includes the shear flexibility of the lattice, which lowers it slightly. The Euler
+# load of a clamped-free column is P = pi^2 EI / (4 L^2) (Timoshenko and Gere, Theory of
+# Elastic Stability, 1961, chapter 2). The test then finds the load at which a column with a
+# lateral tip force of 0.02 N (an eccentricity of about 1 mm at zero axial load) grows a lateral deflection above 5 percent of L (bisection on the load, with
+# velocity damping so the column settles) and compares it with the formula. Pass when the two
+# agree within 10 percent. The simple formula for EI from the four axial chains
+# (EI = k h a^2, a = h) is printed for reference only.
+
+import softbody.sbworld { sbInit, sbAddNode, sbFinalize, sbStep, sbStartLeapfrog, sbSetGravity, sbSetStep, sbSetNodeFlag, sbNodeCount, sbPosX, sbPosY, sbPosZ, sbSetExternalForce, sbSetVelocityDamping, sbCheckStep, sbShutdown, SB_FIXED }
+import softbody.sbshapes { sbsBlock }
+
+extern {
+    function sqrt(x: f64) -> f64
+    function printf(fmt: string, ...) -> i32
+}
+
+const NX: i32 = 21
+const HH: f64 = 0.1
+
+# Builds the column and runs it. The returned value is the tip displacement in y (the mean of
+# the four tip nodes, relative to their start). lateral is the tip force in y, axial the compressive tip force in -x.
+function column(axial: f64, lateral: f64, steps: i32, damp: f64) -> f64 {
+    sbInit(200, 2000, 10, 1)
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetStep(0.0005)
+    let first: i32 = sbsBlock(NX, 2, 2, HH, 0.0, 0.0, 0.0, 42.0, 1.0e5, 5.0e4, 10.0, 0.01)
+    for j in 0 to 2 {
+        for k in 0 to 2 {
+            let base: i32 = first + j * 2 + k
+            sbSetNodeFlag(base, SB_FIXED)
+            let top: i32 = first + ((NX - 1) * 2 + j) * 2 + k
+            sbSetExternalForce(top, 0.0 - axial / 4.0, lateral / 4.0, 0.0)
+        }
+    }
+    sbFinalize()
+    sbSetVelocityDamping(damp)
+    sbStartLeapfrog()
+    for s in 0 to steps {
+        sbStep()
+    }
+    let mut ty: f64 = 0.0
+    for j in 0 to 2 {
+        for k in 0 to 2 {
+            let top: i32 = first + ((NX - 1) * 2 + j) * 2 + k
+            ty = ty + sbPosY()[top]
+        }
+    }
+    ty = ty / 4.0
+    sbShutdown()
+    return ty - 0.5 * HH
+}
+
+function main() -> i32 {
+    let len: f64 = (NX - 1) as f64 * HH
+    let pi: f64 = 3.141592653589793
+    # bending stiffness from a lateral tip load of 2 N
+    let d: f64 = column(0.0, 2.0, 20000, 3.0)
+    let ei: f64 = 2.0 * len * len * len / (3.0 * d)
+    let eiChains: f64 = 1.0e5 * HH * HH * HH
+    let pcr: f64 = pi * pi * ei / (4.0 * len * len)
+    printf("buckling: tip deflection %.5f m under 2 N, measured EI %.3f N m^2, axial-chain estimate %.3f\n", d, ei, eiChains)
+    printf("buckling: Euler load from the measured EI %.3f N\n", pcr)
+    let mut lo: f64 = 0.4 * pcr
+    let mut hi: f64 = 1.8 * pcr
+    for it in 0 to 9 {
+        let mid: f64 = 0.5 * (lo + hi)
+        let defl: f64 = column(mid, 0.02, 60000, 0.5)
+        let mut a: f64 = defl
+        if a < 0.0 {
+            a = 0.0 - a
+        }
+        if a > 0.05 * len {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    let found: f64 = 0.5 * (lo + hi)
+    let err: f64 = (found - pcr) / pcr
+    printf("buckling: load at which the imperfect column buckles %.3f N, formula %.3f N, error %.2f percent\n", found, pcr, 100.0 * err)
+    if err < 0.1 and err > -0.1 {
+        println("PASS soft_buckling")
+        return 0
+    }
+    println("FAIL soft_buckling")
+    return 1
+}

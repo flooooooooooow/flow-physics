@@ -1,0 +1,46 @@
+# @module physics.testkit_geo
+# Manifold assertions for the collision tests.
+
+import physics.testkit { tk_check, tk_near }
+import physics.math.vec3 { Vec3, vec3, vec3_length, vec3_sub }
+import physics.contact { Manifold, ContactPoint }
+
+export function chk_normal(name: string, m: Manifold, nx: f64, ny: f64, nz: f64, tol: f64) -> void {
+    tk_near(name, vec3_length(vec3_sub(m.normal, vec3(nx, ny, nz))), 0.0, tol)
+}
+
+export function chk_count(name: string, m: Manifold, n: i32) -> void {
+    tk_check(name, m.n == n)
+    if m.n != n {
+        println("  manifold count")
+        println(m.n)
+    }
+}
+
+# True when some point is within tol of (px, py, pz) with the given depth.
+export function has_point(m: Manifold, px: f64, py: f64, pz: f64, depth: f64, tol: f64) -> bool {
+    for i in 0 to m.n {
+        let d: f64 = vec3_length(vec3_sub(m.pts[i].pos, vec3(px, py, pz)))
+        let dd: f64 = m.pts[i].depth - depth
+        let ad: f64 = if dd < 0.0 { -dd } else { dd }
+        if d <= tol and ad <= tol {
+            return true
+        }
+    }
+    return false
+}
+
+export function chk_point(name: string, m: Manifold, px: f64, py: f64, pz: f64, depth: f64, tol: f64) -> void {
+    tk_check(name, has_point(m, px, py, pz, depth, tol))
+}
+
+export function all_depths_equal(m: Manifold, depth: f64, tol: f64) -> bool {
+    for i in 0 to m.n {
+        let dd: f64 = m.pts[i].depth - depth
+        let ad: f64 = if dd < 0.0 { -dd } else { dd }
+        if ad > tol {
+            return false
+        }
+    }
+    return true
+}

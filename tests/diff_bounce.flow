@@ -1,0 +1,131 @@
+# Differentiable physics: the gradient of a bounce landing position with
+# respect to launch speed, computed three ways.
+#
+#   1. Dual numbers (forward-mode autodiff from stdlib/autodiff.flow) through
+#      the closed form of a launch, one bounce and the next landing.
+#   2. The closed-form derivative worked out by hand.
+#   3. Central finite differences of the rigid-body engine itself.
+#
+# The engine is first order in the step, so its finite difference agrees with
+# the autodiff gradient to a few percent, and the two exact computations agree
+# to float precision.
+
+import "stdlib/autodiff.flow"
+import physics.testkit { tk_check, tk_near, tk_finish, tk_value }
+import physics.math.vec3 { Vec3, vec3, vec3_zero }
+import physics.math.quat { quat_identity }
+import physics.shapes { shape_sphere, shape_plane }
+import physics.world { World, world_new, world_step, world_add_body, world_add_static, world_pos, world_lin_vel, world_set_lin_vel, world_set_material }
+
+# Landing distance of a ball launched from height h0 (above the floor) at
+# angle alpha, bounced once with restitution e, measured to its second
+# touchdown. The launch speed and restitution are Dual so either can be
+# differentiated.
+function landing(v: Dual, e: Dual, alpha: f32, h0: f32, g: f32) -> Dual {
+    let vx: Dual = v * cos(alpha)
+    let vy: Dual = v * sin(alpha)
+    let vi: Dual = dual_sqrt(vy * vy + 2.0 * g * h0)
+    let t1: Dual = (vy + vi) / g
+    let t2: Dual = 2.0 * e * vi / g
+    return vx * (t1 + t2)
+}
+
+# The same function in f64, for finite differences and the hand derivative.
+function landing_f64(v: f64, e: f64, alpha: f64, h0: f64, g: f64) -> f64 {
+    let vx: f64 = v * cos(alpha)
+    let vy: f64 = v * sin(alpha)
+    let vi: f64 = sqrt(vy * vy + 2.0 * g * h0)
+    return vx * ((vy + vi) / g + 2.0 * e * vi / g)
+}
+
+function landing_dv_exact(v: f64, e: f64, alpha: f64, h0: f64, g: f64) -> f64 {
+    let c: f64 = cos(alpha)
+    let s: f64 = sin(alpha)
+    let vy: f64 = v * s
+    let vi: f64 = sqrt(vy * vy + 2.0 * g * h0)
+    let t: f64 = (vy + vi + 2.0 * e * vi) / g
+    return c * t + v * c * (s + (1.0 + 2.0 * e) * vy * s / vi) / g
+}
+
+# x position at the second touchdown, from the engine.
+function simulate_landing(v: f64, e: f64, alpha: f64, h0: f64, g: f64, dt: f64) -> f64 {
+    let r: f64 = 0.05
+    let mut w: World = world_new(4, 1)
+    w.gravity = vec3(0.0, -g, 0.0)
+    w.sleeping_enabled = 0
+    let floor: i32 = world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    let ball: i32 = world_add_body(&w, shape_sphere(r), vec3(0.0, h0 + r, 0.0), quat_identity(), 1.0)
+    world_set_material(&w, floor, 0.0, e)
+    world_set_material(&w, ball, 0.0, e)
+    world_set_lin_vel(&w, ball, vec3(v * cos(alpha), v * sin(alpha), 0.0))
+    let mut touchdowns: i32 = 0
+    let mut prev_y: f64 = h0 + r
+    let mut prev_x: f64 = 0.0
+    let mut above: bool = true
+    for i in 0 to 20000 {
+        world_step(&w, dt)
+        let p: Vec3 = world_pos(&w, ball)
+        if above and p.y <= r {
+            touchdowns = touchdowns + 1
+            if touchdowns == 2 {
+                let f: f64 = (prev_y - r) / (prev_y - p.y)
+                return prev_x + f * (p.x - prev_x)
+            }
+            above = false
+        }
+        if !above and p.y > r + 0.05 {
+            above = true
+        }
+        prev_y = p.y
+        prev_x = p.x
+    }
+    return -1.0
+}
+
+function main() -> i32 {
+    let g: f64 = 9.81
+    let alpha: f64 = 0.7853981633974483
+    let h0: f64 = 2.0
+    let e: f64 = 0.7
+    let v0: f64 = 6.0
+
+    # 1. Forward-mode autodiff. Seeding the speed with dx() makes grad hold
+    # d(landing)/d(speed).
+    let seeded: Dual = dx(6.0)
+    let x_dual: Dual = landing(seeded, dual_const(0.7), 0.7853982, 2.0, 9.81)
+    # Pipeline form: speed -> seeded Dual -> landing.
+    let x_pipe: Dual = 6.0 |> dx |> landing(_, dual_const(0.7), 0.7853982, 2.0, 9.81)
+
+    # 2. Closed form.
+    let x_exact: f64 = landing_f64(v0, e, alpha, h0, g)
+    let dx_exact: f64 = landing_dv_exact(v0, e, alpha, h0, g)
+
+    # 3. Central difference of the closed form in f64.
+    let hh: f64 = 1.0e-6
+    let dx_fd: f64 = (landing_f64(v0 + hh, e, alpha, h0, g) - landing_f64(v0 - hh, e, alpha, h0, g)) / (2.0 * hh)
+
+    tk_value("landing x", x_exact)
+    tk_value("d landing / d speed, closed form", dx_exact)
+    tk_near("Dual value matches the closed form", x_dual.val as f64, x_exact, 1e-4)
+    tk_near("Dual gradient matches the closed-form derivative", x_dual.grad as f64, dx_exact, 1e-4 * dx_exact)
+    tk_near("pipeline form gives the same gradient", x_pipe.grad as f64, x_dual.grad as f64, 0.0)
+    tk_near("finite difference agrees with the closed-form derivative", dx_fd, dx_exact, 1e-6)
+
+    # Gradient with respect to restitution, from the same function.
+    let de_dual: Dual = landing(dual_const(6.0), dx(0.7), 0.7853982, 2.0, 9.81)
+    let de_fd: f64 = (landing_f64(v0, e + hh, alpha, h0, g) - landing_f64(v0, e - hh, alpha, h0, g)) / (2.0 * hh)
+    tk_near("d landing / d restitution by Dual", de_dual.grad as f64, de_fd, 1e-4 * de_fd)
+
+    # 4. The rigid-body engine, differentiated by central differences.
+    let dt: f64 = 1.0 / 960.0
+    let step: f64 = 0.4
+    let xp: f64 = simulate_landing(v0 + step, e, alpha, h0, g, dt)
+    let xm: f64 = simulate_landing(v0 - step, e, alpha, h0, g, dt)
+    let x0: f64 = simulate_landing(v0, e, alpha, h0, g, dt)
+    let dx_engine: f64 = (xp - xm) / (2.0 * step)
+    tk_value("engine landing x", x0)
+    tk_value("engine finite-difference gradient", dx_engine)
+    tk_near("engine landing position matches the model", x0, x_exact, 0.02 * x_exact)
+    tk_near("engine gradient matches the autodiff gradient", dx_engine, x_dual.grad as f64, 0.05 * dx_exact)
+    return tk_finish()
+}

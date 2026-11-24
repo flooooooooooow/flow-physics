@@ -1,0 +1,198 @@
+# @module physics.raycast
+# Ray queries against single shapes. The ray direction must be a unit vector.
+# A ray that starts inside a shape reports no hit for solid shapes (box,
+# sphere, capsule) and for the half space of a plane.
+
+import physics.math.scalar { absf, minf, maxf }
+import physics.math.vec3 { Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_madd, vec3_normalize, vec3_zero, vec3_length2, vec3_neg }
+import physics.math.transform { Transform, transform_apply, transform_inv_apply, transform_apply_dir, transform_inv_apply_dir }
+import physics.shapes { Shape, SHAPE_SPHERE, SHAPE_BOX, SHAPE_CAPSULE, SHAPE_PLANE, SHAPE_HEIGHTFIELD, hf_height, hf_normal }
+
+export struct RayHit {
+    hit: bool,
+    t: f64,
+    point: Vec3,
+    normal: Vec3
+}
+
+export function ray_miss() -> RayHit {
+    return RayHit { hit: false, t: 0.0, point: vec3_zero(), normal: vec3(0.0, 1.0, 0.0) }
+}
+
+function make_hit(o: Vec3, d: Vec3, t: f64, n: Vec3) -> RayHit {
+    return RayHit { hit: true, t: t, point: vec3_madd(o, d, t), normal: n }
+}
+
+# Nearest root of |o + t d - c|^2 = r^2 with t >= 0, origin outside.
+function ray_sphere(o: Vec3, d: Vec3, c: Vec3, r: f64, max_t: f64) -> RayHit {
+    let oc: Vec3 = vec3_sub(o, c)
+    let b: f64 = vec3_dot(oc, d)
+    let cc: f64 = vec3_dot(oc, oc) - r * r
+    if cc > 0.0 and b > 0.0 {
+        return ray_miss()
+    }
+    let disc: f64 = b * b - cc
+    if disc < 0.0 {
+        return ray_miss()
+    }
+    let t: f64 = -b - sqrt(disc)
+    if t < 0.0 or t > max_t {
+        return ray_miss()
+    }
+    let p: Vec3 = vec3_madd(o, d, t)
+    return make_hit(o, d, t, vec3_normalize(vec3_sub(p, c)))
+}
+
+function ray_box_local(o: Vec3, d: Vec3, h: Vec3, max_t: f64) -> RayHit {
+    let mut tmin: f64 = 0.0
+    let mut tmax: f64 = max_t
+    let mut axis: i32 = -1
+    let mut sgn: f64 = 1.0
+    for k in 0 to 3 {
+        let ok: f64 = if k == 0 { o.x } else { if k == 1 { o.y } else { o.z } }
+        let dk: f64 = if k == 0 { d.x } else { if k == 1 { d.y } else { d.z } }
+        let hk: f64 = if k == 0 { h.x } else { if k == 1 { h.y } else { h.z } }
+        if absf(dk) < 1.0e-14 {
+            if ok < -hk or ok > hk {
+                return ray_miss()
+            }
+        } else {
+            let inv: f64 = 1.0 / dk
+            let mut t1: f64 = (-hk - ok) * inv
+            let mut t2: f64 = (hk - ok) * inv
+            let mut s: f64 = -1.0
+            if t1 > t2 {
+                let tmp: f64 = t1
+                t1 = t2
+                t2 = tmp
+                s = 1.0
+            }
+            if t1 > tmin {
+                tmin = t1
+                axis = k
+                sgn = s
+            }
+            tmax = minf(tmax, t2)
+            if tmin > tmax {
+                return ray_miss()
+            }
+        }
+    }
+    if axis < 0 {
+        return ray_miss()
+    }
+    let n: Vec3 = if axis == 0 { vec3(sgn, 0.0, 0.0) } else { if axis == 1 { vec3(0.0, sgn, 0.0) } else { vec3(0.0, 0.0, sgn) } }
+    return make_hit(o, d, tmin, n)
+}
+
+function ray_capsule_local(o: Vec3, d: Vec3, r: f64, hh: f64, max_t: f64) -> RayHit {
+    let mut best: RayHit = ray_miss()
+    # Cylinder side: x^2 + z^2 = r^2 for |y| <= hh.
+    let a: f64 = d.x * d.x + d.z * d.z
+    if a > 1.0e-14 {
+        let b: f64 = o.x * d.x + o.z * d.z
+        let c: f64 = o.x * o.x + o.z * o.z - r * r
+        let disc: f64 = b * b - a * c
+        if disc >= 0.0 and c > 0.0 {
+            let t: f64 = (-b - sqrt(disc)) / a
+            if t >= 0.0 and t <= max_t {
+                let y: f64 = o.y + t * d.y
+                if y >= -hh and y <= hh {
+                    let p: Vec3 = vec3_madd(o, d, t)
+                    best = make_hit(o, d, t, vec3_normalize(vec3(p.x, 0.0, p.z)))
+                }
+            }
+        }
+    }
+    let top: RayHit = ray_sphere(o, d, vec3(0.0, hh, 0.0), r, max_t)
+    if top.hit and top.point.y >= hh and (!best.hit or top.t < best.t) {
+        best = top
+    }
+    let bot: RayHit = ray_sphere(o, d, vec3(0.0, -hh, 0.0), r, max_t)
+    if bot.hit and bot.point.y <= -hh and (!best.hit or bot.t < best.t) {
+        best = bot
+    }
+    return best
+}
+
+function ray_heightfield_local(o: Vec3, d: Vec3, s: Shape, max_t: f64) -> RayHit {
+    let x1: f64 = s.hf_ox + ((s.hf_nx - 1) as f64) * s.hf_cell
+    let z1: f64 = s.hf_oz + ((s.hf_nz - 1) as f64) * s.hf_cell
+    let step: f64 = 0.25 * s.hf_cell
+    let mut t: f64 = 0.0
+    let mut prev_above: bool = false
+    let mut prev_t: f64 = 0.0
+    let mut started: bool = false
+    while t <= max_t + step {
+        let tt: f64 = minf(t, max_t)
+        let p: Vec3 = vec3_madd(o, d, tt)
+        if p.x >= s.hf_ox and p.x <= x1 and p.z >= s.hf_oz and p.z <= z1 {
+            let above: bool = p.y >= hf_height(s, p.x, p.z)
+            if started and prev_above and !above {
+                # Bisect between prev_t and tt.
+                let mut lo: f64 = prev_t
+                let mut hi: f64 = tt
+                for it in 0 to 40 {
+                    let mid: f64 = 0.5 * (lo + hi)
+                    let q: Vec3 = vec3_madd(o, d, mid)
+                    if q.y >= hf_height(s, q.x, q.z) {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                let hp: Vec3 = vec3_madd(o, d, hi)
+                return make_hit(o, d, hi, hf_normal(s, hp.x, hp.z))
+            }
+            prev_above = above
+            prev_t = tt
+            started = true
+        } else {
+            started = false
+        }
+        t = t + step
+    }
+    return ray_miss()
+}
+
+# Cast a ray (origin o, unit direction d) against shape s placed at t.
+export function ray_shape(o: Vec3, d: Vec3, max_t: f64, s: Shape, t: Transform) -> RayHit {
+    if s.kind == SHAPE_SPHERE {
+        return ray_sphere(o, d, t.pos, s.radius, max_t)
+    }
+    if s.kind == SHAPE_PLANE {
+        let nw: Vec3 = transform_apply_dir(t, s.normal)
+        let off: f64 = s.offset + vec3_dot(nw, t.pos)
+        let dn: f64 = vec3_dot(nw, d)
+        let dist: f64 = vec3_dot(nw, o) - off
+        if dn >= 0.0 or dist < 0.0 {
+            return ray_miss()
+        }
+        let tt: f64 = -dist / dn
+        if tt > max_t {
+            return ray_miss()
+        }
+        return make_hit(o, d, tt, nw)
+    }
+    let lo: Vec3 = transform_inv_apply(t, o)
+    let ld: Vec3 = transform_inv_apply_dir(t, d)
+    if s.kind == SHAPE_BOX {
+        let h: RayHit = ray_box_local(lo, ld, s.half, max_t)
+        if !h.hit {
+            return h
+        }
+        return make_hit(o, d, h.t, transform_apply_dir(t, h.normal))
+    }
+    if s.kind == SHAPE_CAPSULE {
+        let h: RayHit = ray_capsule_local(lo, ld, s.radius, s.half_height, max_t)
+        if !h.hit {
+            return h
+        }
+        return make_hit(o, d, h.t, transform_apply_dir(t, h.normal))
+    }
+    let h: RayHit = ray_heightfield_local(lo, ld, s, max_t)
+    if !h.hit {
+        return h
+    }
+    return make_hit(o, d, h.t, transform_apply_dir(t, h.normal))
+}

@@ -1,0 +1,143 @@
+# Side view of the sedan hitting the rigid barrier at 56 km/h, drawn from the node positions.
+# Triangles are coloured by plastic strain: grey-blue for none, through yellow to red for nodes whose most
+# shortened beam has lost 25 percent of its rest length or more. Every frame is 4 ms of simulated time (8 steps of 0.5 ms).
+#
+#   flow record examples/softbody/crash_gif.flow --frames 76 --stride 1 --fps 15 --width 480 --gif docs/media/softbody_crash.gif
+
+import "stdlib/gfx.flow"
+import "stdlib/render3d.flow"
+import softbody.sbworld { sbStep, sbStartLeapfrog, sbPosX, sbPosY, sbPosZ, sbNodeCount, sbBeamCount, sbBeamN1, sbBeamN2, sbPlasticStrain, sbTriCount, sbTriA, sbTriB, sbTriC, sbTriFlags, SB_TRI_COLLIDE }
+import softbody.sbcar { sbCarDefaults, SbCarParams, sbCarReport }
+import softbody.sbcrash { sbCrashPrepare }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+}
+
+const GW: i32 = 480
+const GH: i32 = 270
+
+function colourOf(strain: f64) -> V3 {
+    let mut t: f64 = strain / 0.25
+    if t > 1.0 {
+        t = 1.0
+    }
+    if t < 0.0 {
+        t = 0.0
+    }
+    if t < 0.5 {
+        let u: f32 = (t * 2.0) as f32
+        return v3(0.55 + 0.40 * u, 0.62 + 0.28 * u, 0.74 - 0.54 * u)
+    }
+    let u: f32 = ((t - 0.5) * 2.0) as f32
+    return v3(0.95 - 0.05 * u, 0.90 - 0.75 * u, 0.20 - 0.10 * u)
+}
+
+function pos(i: i32) -> V3 {
+    return v3(sbPosX()[i] as f32, sbPosY()[i] as f32, sbPosZ()[i] as f32)
+}
+
+function main() -> i32 {
+    if !r3d_init(GW, GH) {
+        println("render3d init failed")
+        return 1
+    }
+    r3d_set_ambient(0.45)
+    r3d_set_cull(0)
+    let g: Gfx = gfx_open(GW, GH, "Soft-body crash")
+    let p: ptr<SbCarParams> = sbCarDefaults()
+    let wallX: f64 = sbCrashPrepare(p, 15.556, 1)
+    sbStartLeapfrog()
+    let nn: i32 = sbNodeCount()
+    let nb: i32 = sbBeamCount()
+    let acc: ptr<f64> = calloc(nn as i64, 8) as ptr<f64>
+    let wheel0: i32 = (sbCarReport(18) + sbCarReport(17)) as i32
+    let mut proj: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let mut view: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let mut vp: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let model: array<f32, 16> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let pproj: ptr<f32> = proj
+    let pview: ptr<f32> = view
+    let pvp: ptr<f32> = vp
+    m4_perspective(pproj, r3d_radians(13.0), r3d_aspect(), 0.5, 80.0)
+    m4_look_at(pview, v3(0.0, 0.9, 22.0), v3(0.0, 0.75, 0.0), v3(0.0, 1.0, 0.0))
+    m4_mul(pvp, proj, view)
+    let mut frame: i32 = 0
+    while frame < 76 {
+        if !gfx_frame_pump(g) {
+            break
+        }
+        for s in 0 to 8 {
+            sbStep()
+        }
+        for i in 0 to nn {
+            acc[i] = 0.0
+        }
+        for b in 0 to nb {
+            let st: f64 = sbPlasticStrain(b)
+            let a: i32 = sbBeamN1()[b]
+            let c: i32 = sbBeamN2()[b]
+            if st > acc[a] {
+                acc[a] = st
+            }
+            if st > acc[c] {
+                acc[c] = st
+            }
+        }
+        r3d_mesh_reset()
+        # ground and wall
+        r3d_mesh_quad(v3(-30.0, 0.0, 30.0), v3(10.0, 0.0, 30.0), v3(10.0, 0.0, -10.0), v3(-30.0, 0.0, -10.0), v3(0.46, 0.50, 0.44))
+        r3d_mesh_box(v3((wallX + 0.15) as f32, 1.25, 0.0), v3(0.15, 1.25, 1.6), v3(0.62, 0.62, 0.64))
+        for t in 0 to sbTriCount() {
+            if (sbTriFlags()[t] & SB_TRI_COLLIDE) != 0 {
+                let a: i32 = sbTriA()[t]
+                let b: i32 = sbTriB()[t]
+                let c: i32 = sbTriC()[t]
+                let pa: V3 = pos(a)
+                let pb: V3 = pos(b)
+                let pc: V3 = pos(c)
+                let n: V3 = v3_face_normal(pa, pb, pc)
+                let ca: V3 = colourOf(acc[a])
+                let cb: V3 = colourOf(acc[b])
+                let cc: V3 = colourOf(acc[c])
+                let ia: i32 = r3d_mesh_vertex(pa, n, ca)
+                let ib: i32 = r3d_mesh_vertex(pb, n, cb)
+                let ic: i32 = r3d_mesh_vertex(pc, n, cc)
+                let ok: bool = r3d_mesh_tri(ia, ib, ic)
+            }
+        }
+        # wheels: tread and both discs
+        for w in 0 to 4 {
+            let base: i32 = wheel0 + w * 25
+            let dark: V3 = v3(0.12, 0.12, 0.14)
+            for s in 0 to 2 {
+                for a in 0 to 12 {
+                    let r0: i32 = base + 1 + s * 12 + a
+                    let r1: i32 = base + 1 + s * 12 + (a + 1) % 12
+                    let pa: V3 = pos(r0)
+                    let pb: V3 = pos(r1)
+                    let ph: V3 = pos(base)
+                    let n: V3 = v3_face_normal(pa, pb, ph)
+                    let ia: i32 = r3d_mesh_vertex(pa, n, dark)
+                    let ib: i32 = r3d_mesh_vertex(pb, n, dark)
+                    let ic: i32 = r3d_mesh_vertex(ph, n, dark)
+                    let ok: bool = r3d_mesh_tri(ia, ib, ic)
+                }
+            }
+            for a in 0 to 12 {
+                let q0: i32 = base + 1 + a
+                let q1: i32 = base + 1 + (a + 1) % 12
+                let q2: i32 = base + 13 + (a + 1) % 12
+                let q3: i32 = base + 13 + a
+                r3d_mesh_quad(pos(q0), pos(q1), pos(q2), pos(q3), dark)
+            }
+        }
+        r3d_clear_gradient(v3(0.74, 0.82, 0.90), v3(0.90, 0.92, 0.94))
+        r3d_draw_mesh(model, vp, v3(0.35, 0.85, 0.40), R3D_FLAT)
+        r3d_present(g)
+        gfx_present(g)
+        frame = frame + 1
+    }
+    gfx_close(g)
+    return 0
+}

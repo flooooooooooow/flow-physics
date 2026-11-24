@@ -1,0 +1,309 @@
+# @module physics.contactsolver
+# Contact constraints for the sequential impulse solver.
+#
+# Each contact point has a normal row (impulse >= 0) and two friction rows
+# whose accumulated impulse is clamped to a circular Coulomb cone,
+# |lt| <= mu * ln. Restitution is a velocity target applied only when the
+# closing speed exceeds a threshold. Penetration is removed by a second pass
+# over pseudo velocities (split impulse), which moves positions without
+# touching real velocities.
+
+import physics.math.scalar { maxf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_madd, vec3_perp, vec3_length }
+import physics.math.mat3 { mat3_mul_vec }
+import physics.body { Body }
+import physics.contact { Manifold, ContactPoint }
+
+export struct CPoint {
+    pos: Vec3,
+    depth: f64,
+    id: i32,
+    ra: Vec3,
+    rb: Vec3,
+    rn_a: Vec3,
+    rn_b: Vec3,
+    r1_a: Vec3,
+    r1_b: Vec3,
+    r2_a: Vec3,
+    r2_b: Vec3,
+    mn: f64,
+    m1: f64,
+    m2: f64,
+    bias_v: f64,
+    bias_p: f64,
+    ln: f64,
+    l1: f64,
+    l2: f64,
+    lp: f64,
+    lf: Vec3
+}
+
+export struct ContactCon {
+    a: i32,
+    b: i32,
+    key: i64,
+    normal: Vec3,
+    t1: Vec3,
+    t2: Vec3,
+    friction: f64,
+    restitution: f64,
+    n: i32,
+    pts: array<CPoint, 4>
+}
+
+function cpoint_zero() -> CPoint {
+    let z: Vec3 = vec3_zero()
+    return CPoint {
+        pos: z, depth: 0.0, id: 0,
+        ra: z, rb: z, rn_a: z, rn_b: z, r1_a: z, r1_b: z, r2_a: z, r2_b: z,
+        mn: 0.0, m1: 0.0, m2: 0.0, bias_v: 0.0, bias_p: 0.0,
+        ln: 0.0, l1: 0.0, l2: 0.0, lp: 0.0, lf: z
+    }
+}
+
+export function cc_make(a: i32, b: i32, key: i64, m: Manifold, friction: f64, restitution: f64) -> ContactCon {
+    let z: CPoint = cpoint_zero()
+    let t1: Vec3 = vec3_perp(m.normal)
+    let mut cc: ContactCon = ContactCon {
+        a: a,
+        b: b,
+        key: key,
+        normal: m.normal,
+        t1: t1,
+        t2: vec3_cross(m.normal, t1),
+        friction: friction,
+        restitution: restitution,
+        n: m.n,
+        pts: [z, z, z, z]
+    }
+    for i in 0 to m.n {
+        cc.pts[i].pos = m.pts[i].pos
+        cc.pts[i].depth = m.pts[i].depth
+        cc.pts[i].id = m.pts[i].id
+    }
+    return cc
+}
+
+# Copy accumulated impulses from last step's constraint for the same pair,
+# matching points by feature id. Skipped when the normal turned by more than
+# about 25 degrees.
+export function cc_inherit(cc: ptr<ContactCon>, old: ptr<ContactCon>) -> void {
+    if vec3_dot(cc.normal, old.normal) < 0.9 {
+        return
+    }
+    for i in 0 to cc.n {
+        for j in 0 to old.n {
+            if cc.pts[i].id == old.pts[j].id {
+                cc.pts[i].ln = old.pts[j].ln
+                cc.pts[i].l1 = vec3_dot(old.pts[j].lf, cc.t1)
+                cc.pts[i].l2 = vec3_dot(old.pts[j].lf, cc.t2)
+                break
+            }
+        }
+    }
+}
+
+function eff_mass(a: ptr<Body>, b: ptr<Body>, ra_x: Vec3, rb_x: Vec3) -> f64 {
+    let k: f64 = a.inv_mass + b.inv_mass
+        + vec3_dot(ra_x, mat3_mul_vec(a.inv_inertia_world, ra_x))
+        + vec3_dot(rb_x, mat3_mul_vec(b.inv_inertia_world, rb_x))
+    if k < 1.0e-300 {
+        return 0.0
+    }
+    return 1.0 / k
+}
+
+# The impulse helpers below are written out in scalar arithmetic. Every
+# function that returns a struct pays for a runtime hook that Flow 2.0.0 emits
+# at each struct return, and these run for every contact point on every
+# iteration. See docs/compiler-notes.md.
+
+# Body a gets -lambda * (l / m, I^-1 ra_x) and body b gets +lambda * (l / m, I^-1 rb_x).
+function apply(a: ptr<Body>, b: ptr<Body>, ra_x: Vec3, rb_x: Vec3, l: Vec3, lambda: f64) -> void {
+    let ka: f64 = -a.inv_mass * lambda
+    a.lin_vel.x = a.lin_vel.x + l.x * ka
+    a.lin_vel.y = a.lin_vel.y + l.y * ka
+    a.lin_vel.z = a.lin_vel.z + l.z * ka
+    let m: ptr<Mat3> = &a.inv_inertia_world
+    a.ang_vel.x = a.ang_vel.x - lambda * (m.r0.x * ra_x.x + m.r0.y * ra_x.y + m.r0.z * ra_x.z)
+    a.ang_vel.y = a.ang_vel.y - lambda * (m.r1.x * ra_x.x + m.r1.y * ra_x.y + m.r1.z * ra_x.z)
+    a.ang_vel.z = a.ang_vel.z - lambda * (m.r2.x * ra_x.x + m.r2.y * ra_x.y + m.r2.z * ra_x.z)
+    let kb: f64 = b.inv_mass * lambda
+    b.lin_vel.x = b.lin_vel.x + l.x * kb
+    b.lin_vel.y = b.lin_vel.y + l.y * kb
+    b.lin_vel.z = b.lin_vel.z + l.z * kb
+    let n: ptr<Mat3> = &b.inv_inertia_world
+    b.ang_vel.x = b.ang_vel.x + lambda * (n.r0.x * rb_x.x + n.r0.y * rb_x.y + n.r0.z * rb_x.z)
+    b.ang_vel.y = b.ang_vel.y + lambda * (n.r1.x * rb_x.x + n.r1.y * rb_x.y + n.r1.z * rb_x.z)
+    b.ang_vel.z = b.ang_vel.z + lambda * (n.r2.x * rb_x.x + n.r2.y * rb_x.y + n.r2.z * rb_x.z)
+}
+
+function apply_p(a: ptr<Body>, b: ptr<Body>, ra_x: Vec3, rb_x: Vec3, l: Vec3, lambda: f64) -> void {
+    let ka: f64 = -a.inv_mass * lambda
+    a.pseudo_v.x = a.pseudo_v.x + l.x * ka
+    a.pseudo_v.y = a.pseudo_v.y + l.y * ka
+    a.pseudo_v.z = a.pseudo_v.z + l.z * ka
+    let m: ptr<Mat3> = &a.inv_inertia_world
+    a.pseudo_w.x = a.pseudo_w.x - lambda * (m.r0.x * ra_x.x + m.r0.y * ra_x.y + m.r0.z * ra_x.z)
+    a.pseudo_w.y = a.pseudo_w.y - lambda * (m.r1.x * ra_x.x + m.r1.y * ra_x.y + m.r1.z * ra_x.z)
+    a.pseudo_w.z = a.pseudo_w.z - lambda * (m.r2.x * ra_x.x + m.r2.y * ra_x.y + m.r2.z * ra_x.z)
+    let kb: f64 = b.inv_mass * lambda
+    b.pseudo_v.x = b.pseudo_v.x + l.x * kb
+    b.pseudo_v.y = b.pseudo_v.y + l.y * kb
+    b.pseudo_v.z = b.pseudo_v.z + l.z * kb
+    let n: ptr<Mat3> = &b.inv_inertia_world
+    b.pseudo_w.x = b.pseudo_w.x + lambda * (n.r0.x * rb_x.x + n.r0.y * rb_x.y + n.r0.z * rb_x.z)
+    b.pseudo_w.y = b.pseudo_w.y + lambda * (n.r1.x * rb_x.x + n.r1.y * rb_x.y + n.r1.z * rb_x.z)
+    b.pseudo_w.z = b.pseudo_w.z + lambda * (n.r2.x * rb_x.x + n.r2.y * rb_x.y + n.r2.z * rb_x.z)
+}
+
+# d . (velocity of the material point at ra on a, relative to the point at rb on b)
+function rel_vel_along(a: ptr<Body>, b: ptr<Body>, ra: Vec3, rb: Vec3, d: Vec3) -> f64 {
+    let vbx: f64 = b.lin_vel.x + b.ang_vel.y * rb.z - b.ang_vel.z * rb.y
+    let vby: f64 = b.lin_vel.y + b.ang_vel.z * rb.x - b.ang_vel.x * rb.z
+    let vbz: f64 = b.lin_vel.z + b.ang_vel.x * rb.y - b.ang_vel.y * rb.x
+    let vax: f64 = a.lin_vel.x + a.ang_vel.y * ra.z - a.ang_vel.z * ra.y
+    let vay: f64 = a.lin_vel.y + a.ang_vel.z * ra.x - a.ang_vel.x * ra.z
+    let vaz: f64 = a.lin_vel.z + a.ang_vel.x * ra.y - a.ang_vel.y * ra.x
+    return d.x * (vbx - vax) + d.y * (vby - vay) + d.z * (vbz - vaz)
+}
+
+function rel_vel(a: ptr<Body>, b: ptr<Body>, ra: Vec3, rb: Vec3) -> Vec3 {
+    return vec3_sub(vec3_add(b.lin_vel, vec3_cross(b.ang_vel, rb)), vec3_add(a.lin_vel, vec3_cross(a.ang_vel, ra)))
+}
+
+# Geometry, effective masses and restitution targets.
+export function cc_prepare(cc: ptr<ContactCon>, bodies: ptr<Body>, h: f64, rest_threshold: f64, slop: f64, erp: f64, warm: bool) -> void {
+    let a: ptr<Body> = &bodies[cc.a]
+    let b: ptr<Body> = &bodies[cc.b]
+    let n: Vec3 = cc.normal
+    for i in 0 to cc.n {
+        let p: ptr<CPoint> = &cc.pts[i]
+        p.ra = vec3_sub(p.pos, a.pos)
+        p.rb = vec3_sub(p.pos, b.pos)
+        p.rn_a = vec3_cross(p.ra, n)
+        p.rn_b = vec3_cross(p.rb, n)
+        p.r1_a = vec3_cross(p.ra, cc.t1)
+        p.r1_b = vec3_cross(p.rb, cc.t1)
+        p.r2_a = vec3_cross(p.ra, cc.t2)
+        p.r2_b = vec3_cross(p.rb, cc.t2)
+        p.mn = eff_mass(a, b, p.rn_a, p.rn_b)
+        p.m1 = eff_mass(a, b, p.r1_a, p.r1_b)
+        p.m2 = eff_mass(a, b, p.r2_a, p.r2_b)
+        let vn0: f64 = vec3_dot(rel_vel(a, b, p.ra, p.rb), n)
+        p.bias_v = 0.0
+        if vn0 < -rest_threshold {
+            p.bias_v = -cc.restitution * vn0
+        }
+        p.bias_p = erp / h * maxf(p.depth - slop, 0.0)
+        p.lp = 0.0
+        if !warm {
+            p.ln = 0.0
+            p.l1 = 0.0
+            p.l2 = 0.0
+        }
+    }
+}
+
+# Apply the stored impulses. This runs after cc_prepare has run for every
+# contact: the restitution target of each point is the closing speed before
+# any warm start, and a warm start applied while other contacts were still
+# being prepared would change those speeds and fake a bounce.
+export function cc_warm_start(cc: ptr<ContactCon>, bodies: ptr<Body>) -> void {
+    let a: ptr<Body> = &bodies[cc.a]
+    let b: ptr<Body> = &bodies[cc.b]
+    for i in 0 to cc.n {
+        let p: ptr<CPoint> = &cc.pts[i]
+        if p.ln != 0.0 or p.l1 != 0.0 or p.l2 != 0.0 {
+            apply(a, b, p.rn_a, p.rn_b, cc.normal, p.ln)
+            apply(a, b, p.r1_a, p.r1_b, cc.t1, p.l1)
+            apply(a, b, p.r2_a, p.r2_b, cc.t2, p.l2)
+        }
+    }
+}
+
+# One Gauss-Seidel sweep over this manifold's points. `reverse` runs the
+# points in the opposite order; the world alternates the direction on odd
+# iterations so the sweep has no fixed first point to favour.
+export function cc_solve(cc: ptr<ContactCon>, bodies: ptr<Body>, reverse: bool) -> void {
+    let a: ptr<Body> = &bodies[cc.a]
+    let b: ptr<Body> = &bodies[cc.b]
+    let n: Vec3 = cc.normal
+    for j in 0 to cc.n {
+        let i: i32 = if reverse { cc.n - 1 - j } else { j }
+        let p: ptr<CPoint> = &cc.pts[i]
+        # Friction first, clamped to the cone from the current normal impulse.
+        let d1: f64 = -p.m1 * rel_vel_along(a, b, p.ra, p.rb, cc.t1)
+        let d2: f64 = -p.m2 * rel_vel_along(a, b, p.ra, p.rb, cc.t2)
+        let mut n1: f64 = p.l1 + d1
+        let mut n2: f64 = p.l2 + d2
+        let limit: f64 = cc.friction * p.ln
+        let mag: f64 = sqrt(n1 * n1 + n2 * n2)
+        if mag > limit {
+            let s: f64 = if mag > 1.0e-300 { limit / mag } else { 0.0 }
+            n1 = n1 * s
+            n2 = n2 * s
+        }
+        let e1: f64 = n1 - p.l1
+        let e2: f64 = n2 - p.l2
+        p.l1 = n1
+        p.l2 = n2
+        if e1 != 0.0 {
+            apply(a, b, p.r1_a, p.r1_b, cc.t1, e1)
+        }
+        if e2 != 0.0 {
+            apply(a, b, p.r2_a, p.r2_b, cc.t2, e2)
+        }
+        # Normal row.
+        let vn: f64 = rel_vel_along(a, b, p.ra, p.rb, n)
+        let mut ln: f64 = p.ln + p.mn * (p.bias_v - vn)
+        if ln < 0.0 {
+            ln = 0.0
+        }
+        let dn: f64 = ln - p.ln
+        p.ln = ln
+        if dn != 0.0 {
+            apply(a, b, p.rn_a, p.rn_b, n, dn)
+        }
+    }
+}
+
+# One sweep of the position pass on pseudo velocities.
+export function cc_solve_position(cc: ptr<ContactCon>, bodies: ptr<Body>) -> void {
+    let a: ptr<Body> = &bodies[cc.a]
+    let b: ptr<Body> = &bodies[cc.b]
+    let n: Vec3 = cc.normal
+    for i in 0 to cc.n {
+        let p: ptr<CPoint> = &cc.pts[i]
+        if p.bias_p > 0.0 {
+            let vp: Vec3 = vec3_sub(vec3_add(b.pseudo_v, vec3_cross(b.pseudo_w, p.rb)), vec3_add(a.pseudo_v, vec3_cross(a.pseudo_w, p.ra)))
+            let vn: f64 = vec3_dot(vp, n)
+            let mut lp: f64 = p.lp + p.mn * (p.bias_p - vn)
+            if lp < 0.0 {
+                lp = 0.0
+            }
+            let d: f64 = lp - p.lp
+            p.lp = lp
+            if d != 0.0 {
+                apply_p(a, b, p.rn_a, p.rn_b, n, d)
+            }
+        }
+    }
+}
+
+# Record friction as a world vector so the next step can re-project it.
+export function cc_store(cc: ptr<ContactCon>) -> void {
+    for i in 0 to cc.n {
+        let p: ptr<CPoint> = &cc.pts[i]
+        p.lf = vec3_add(vec3_scale(cc.t1, p.l1), vec3_scale(cc.t2, p.l2))
+    }
+}
+
+# Total normal impulse over the points (units of N s).
+export function cc_normal_impulse(cc: ptr<ContactCon>) -> f64 {
+    let mut s: f64 = 0.0
+    for i in 0 to cc.n {
+        s = s + cc.pts[i].ln
+    }
+    return s
+}

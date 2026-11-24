@@ -1,0 +1,75 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_seed, tk_rand_range }
+import physics.math.scalar { maxf }
+import physics.math.vec3 { Vec3, vec3, vec3_length, vec3_sub, vec3_cross, vec3_dot }
+import physics.math.mat3 { Mat3, mat3_rows, mat3_identity, mat3_mul, mat3_mul_vec, mat3_transpose, mat3_inverse, mat3_det, mat3_skew, mat3_outer, mat3_trace, mat3_similarity, mat3_max_diff, mat3_diag, mat3_add, mat3_scale, mat3_at, mat3_cols }
+import physics.math.quat { Quat, quat, quat_normalize, quat_to_mat3 }
+
+function rand_vec() -> Vec3 {
+    return vec3(tk_rand_range(-2.0, 2.0), tk_rand_range(-2.0, 2.0), tk_rand_range(-2.0, 2.0))
+}
+
+function rand_mat() -> Mat3 {
+    return mat3_rows(rand_vec(), rand_vec(), rand_vec())
+}
+
+function main() -> i32 {
+    tk_seed(23)
+    # Closed forms.
+    let m: Mat3 = mat3_rows(vec3(2.0, 0.0, 1.0), vec3(1.0, 3.0, 2.0), vec3(1.0, 1.0, 1.0))
+    tk_near("det", mat3_det(m), 2.0 * (3.0 - 2.0) - 0.0 + 1.0 * (1.0 - 3.0), 1e-15)
+    tk_near("trace", mat3_trace(m), 6.0, 0.0)
+    tk_near("at(1,2)", mat3_at(m, 1, 2), 2.0, 0.0)
+    let t: Mat3 = mat3_transpose(m)
+    tk_near("transpose at(2,0)", mat3_at(t, 2, 0), 1.0, 0.0)
+    let v: Vec3 = mat3_mul_vec(m, vec3(1.0, 2.0, 3.0))
+    tk_near("mul_vec x", v.x, 5.0, 1e-15)
+    tk_near("mul_vec y", v.y, 13.0, 1e-15)
+    tk_near("mul_vec z", v.z, 6.0, 1e-15)
+    let sk: Mat3 = mat3_skew(vec3(1.0, 2.0, 3.0))
+    let sv: Vec3 = mat3_mul_vec(sk, vec3(4.0, 5.0, 6.0))
+    let cv: Vec3 = vec3_cross(vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0))
+    tk_near("skew is cross", vec3_length(vec3_sub(sv, cv)), 0.0, 1e-15)
+
+    let mut worst_inv: f64 = 0.0
+    let mut worst_assoc: f64 = 0.0
+    let mut worst_detmul: f64 = 0.0
+    let mut worst_trace: f64 = 0.0
+    let mut worst_det_sim: f64 = 0.0
+    let mut worst_outer: f64 = 0.0
+    let mut worst_tt: f64 = 0.0
+    for i in 0 to 300 {
+        let a: Mat3 = rand_mat()
+        let b: Mat3 = rand_mat()
+        let c: Mat3 = rand_mat()
+        let d: f64 = mat3_det(a)
+        if d > 0.2 or d < -0.2 {
+            worst_inv = maxf(worst_inv, mat3_max_diff(mat3_mul(a, mat3_inverse(a)), mat3_identity()) / 1.0)
+        }
+        worst_assoc = maxf(worst_assoc, mat3_max_diff(mat3_mul(mat3_mul(a, b), c), mat3_mul(a, mat3_mul(b, c))))
+        let dd: f64 = mat3_det(mat3_mul(a, b)) - mat3_det(a) * mat3_det(b)
+        worst_detmul = maxf(worst_detmul, if dd < 0.0 { -dd } else { dd })
+        let rot: Mat3 = quat_to_mat3(quat_normalize(quat(tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0), tk_rand_range(-1.0, 1.0))))
+        let s: Mat3 = mat3_similarity(rot, a)
+        let dt: f64 = mat3_trace(s) - mat3_trace(a)
+        worst_trace = maxf(worst_trace, if dt < 0.0 { -dt } else { dt })
+        let dsd: f64 = mat3_det(s) - mat3_det(a)
+        worst_det_sim = maxf(worst_det_sim, if dsd < 0.0 { -dsd } else { dsd })
+        # (a b^T) x = a (b . x)
+        let p: Vec3 = rand_vec()
+        let q: Vec3 = rand_vec()
+        let x: Vec3 = rand_vec()
+        let lhs: Vec3 = mat3_mul_vec(mat3_outer(p, q), x)
+        let rhs: Vec3 = vec3(p.x * vec3_dot(q, x), p.y * vec3_dot(q, x), p.z * vec3_dot(q, x))
+        worst_outer = maxf(worst_outer, vec3_length(vec3_sub(lhs, rhs)))
+        worst_tt = maxf(worst_tt, mat3_max_diff(mat3_transpose(mat3_mul(a, b)), mat3_mul(mat3_transpose(b), mat3_transpose(a))))
+    }
+    tk_near("A A^-1 = I", worst_inv, 0.0, 1e-13)
+    tk_near("associativity", worst_assoc, 0.0, 1e-13)
+    tk_near("det(AB) = det A det B", worst_detmul, 0.0, 1e-13)
+    tk_near("similarity keeps trace", worst_trace, 0.0, 1e-13)
+    tk_near("similarity keeps det", worst_det_sim, 0.0, 1e-13)
+    tk_near("outer product action", worst_outer, 0.0, 1e-14)
+    tk_near("(AB)^T = B^T A^T", worst_tt, 0.0, 1e-14)
+    tk_near("singular inverse is zero", mat3_trace(mat3_inverse(mat3_diag(1.0, 0.0, 1.0))), 0.0, 0.0)
+    return tk_finish()
+}

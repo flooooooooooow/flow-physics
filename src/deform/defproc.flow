@@ -1,0 +1,121 @@
+# @module deform.defproc
+# A procedural sedan body that is exactly symmetric about the plane z = 0. It is a second input for the
+# shell pipeline (the mesh contract of deform.defmesh), used by the mirror test and the tests that must not depend
+# on the Chrono mesh. Length 4.6 m, width 1.8 m, height 1.3 m, x forward, y up, z right, origin at the centre of mass.
+# Cross sections are superellipses along x with a hood, a cabin and a boot lid. Vertices above the belt line in
+# the cabin are glass, the lowest ring is trim, the rest is body.
+# Names carry a def prefix.
+
+import deform.defmesh { DefMesh, defMeshNew, defMeshBounds, DEF_MAT_BODY, DEF_MAT_GLASS, DEF_MAT_TRIM }
+
+const NX: i32 = 90
+const NR: i32 = 48
+
+function pSgnPow(x: f64, p: f64) -> f64 {
+    let a: f64 = dAbsP(x)
+    let v: f64 = exp(p * log(a + 1.0e-12))
+    if x < 0.0 {
+        return 0.0 - v
+    }
+    return v
+}
+
+# Top surface y of the body at x, from a piecewise profile in metres relative to the centre of mass.
+function pRoof(x: f64) -> f64 {
+    # hood x > 0.9, windscreen 0.9 to 0.2, roof 0.2 to -0.9, rear window -0.9 to -1.5, boot below
+    if x >= 0.9 {
+        let t: f64 = (x - 0.9) / 1.4
+        return 0.12 - 0.12 * t * t
+    }
+    if x >= 0.2 {
+        let t: f64 = (0.9 - x) / 0.7
+        return 0.12 + 0.52 * t
+    }
+    if x >= -0.9 {
+        return 0.64
+    }
+    if x >= -1.5 {
+        let t: f64 = (-0.9 - x) / 0.6
+        return 0.64 - 0.52 * t
+    }
+    let t: f64 = (-1.5 - x) / 0.8
+    return 0.12 - 0.10 * t * t
+}
+
+export function defProcSedan() -> DefMesh {
+    let nv: i32 = (NX + 1) * NR
+    let nt: i32 = NX * NR * 2
+    let m: DefMesh = defMeshNew(nv, nt)
+    for i in 0 to NX + 1 {
+        let u: f64 = (i as f64) / (NX as f64)
+        let x: f64 = -2.3 + 4.6 * u
+        # nose and tail close up smoothly
+        let edge: f64 = sqrt(dMaxP(0.0, 1.0 - exp(8.0 * log(dAbsP(2.0 * u - 1.0) + 1.0e-12))))
+        let top: f64 = pRoof(x)
+        let bot: f64 = -0.62
+        let ymid: f64 = 0.5 * (top + bot)
+        let hh: f64 = 0.5 * (top - bot) * (0.25 + 0.75 * edge)
+        let ww: f64 = (0.9 - 0.0 * x) * (0.2 + 0.8 * edge)
+        for j in 0 to NR {
+            let th: f64 = 6.283185307179586 * (j as f64) / (NR as f64)
+            let z: f64 = ww * pSgnPow(cos(th), 0.3)
+            let y: f64 = ymid + hh * pSgnPow(sin(th), 0.3)
+            let k: i32 = i * NR + j
+            m.pos[k * 3] = x as f32
+            m.pos[k * 3 + 1] = y as f32
+            m.pos[k * 3 + 2] = z as f32
+            let mut mat: i32 = DEF_MAT_BODY
+            let mut r: f64 = 0.55
+            let mut g: f64 = 0.06
+            let mut b: f64 = 0.07
+            if y < bot + 0.12 {
+                mat = DEF_MAT_TRIM
+                r = 0.1
+                g = 0.1
+                b = 0.1
+            }
+            if x < 0.9 and x > -1.5 and y > 0.2 and top > 0.2 and y > ymid + 0.05 {
+                mat = DEF_MAT_GLASS
+                r = 0.05
+                g = 0.07
+                b = 0.09
+            }
+            m.col[k * 3] = r as f32
+            m.col[k * 3 + 1] = g as f32
+            m.col[k * 3 + 2] = b as f32
+            m.mat[k] = mat
+        }
+    }
+    let mut t: i32 = 0
+    for i in 0 to NX {
+        for j in 0 to NR {
+            let j1: i32 = (j + 1) % NR
+            let a: i32 = i * NR + j
+            let b: i32 = i * NR + j1
+            let c: i32 = (i + 1) * NR + j1
+            let d: i32 = (i + 1) * NR + j
+            m.idx[t * 3] = a
+            m.idx[t * 3 + 1] = d
+            m.idx[t * 3 + 2] = c
+            m.idx[t * 3 + 3] = a
+            m.idx[t * 3 + 4] = c
+            m.idx[t * 3 + 5] = b
+            t = t + 2
+        }
+    }
+    return defMeshBounds(m)
+}
+
+function dMaxP(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function dAbsP(a: f64) -> f64 {
+    if a < 0.0 {
+        return 0.0 - a
+    }
+    return a
+}

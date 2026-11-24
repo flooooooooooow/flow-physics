@@ -1,0 +1,84 @@
+# Boxes and spheres of different friction on a 25 degree ramp.
+#
+# Three lanes of boxes and three of spheres, with effective friction 0.1,
+# 0.3 and 0.8.
+# A box holds on the ramp when friction exceeds tan(25 deg) = 0.466. A sphere
+# rolls at 5/7 g sin(theta) when friction is enough, and slides faster when it
+# is not.
+#
+# Record: flow record examples/ramp.flow --frames 180 --gif docs/media/ramp.gif
+
+import "stdlib/gfx.flow"
+import "stdlib/text.flow"
+import "stdlib/render3d.flow"
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_scale, vec3_add }
+import physics.math.quat { Quat, quat_identity, quat_from_axis_angle }
+import physics.shapes { shape_box, shape_sphere, shape_plane }
+import physics.world { World, world_new, world_step_frame, world_add_body, world_add_static, world_set_material }
+import physics.viz { viz_init, viz_camera, viz_clear, viz_body, viz_floor, viz_finish, viz_box }
+
+const WIN_W: i32 = 480
+const WIN_H: i32 = 360
+
+function main() -> i32 {
+    if !viz_init(WIN_W, WIN_H, 52.0) {
+        return 1
+    }
+    let pi: f64 = 3.14159265358979323846
+    let th: f64 = 25.0 * pi / 180.0
+    let q: Quat = quat_from_axis_angle(vec3(0.0, 0.0, 1.0), -th)
+    let n: Vec3 = vec3(sin(th), cos(th), 0.0)
+    let down: Vec3 = vec3(cos(th), -sin(th), 0.0)
+    let origin: Vec3 = vec3(0.0, 3.0, 0.0)
+
+    let mut w: World = world_new(32, 1)
+    let ramp: i32 = world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), origin, q)
+    world_set_material(&w, ramp, 1.0, 0.0)
+    let floor: i32 = world_add_static(&w, shape_plane(vec3(0.0, 1.0, 0.0), 0.0), vec3_zero(), quat_identity())
+    world_set_material(&w, floor, 1.0, 0.0)
+
+    # The pair friction is the geometric mean of the two bodies. The ramp has
+    # friction 1, so these give effective friction 0.1, 0.3 and 0.8.
+    let mus: array<f64, 3> = [0.01, 0.09, 0.64]
+    let mut boxes: array<i32, 3> = [0, 0, 0]
+    let mut balls: array<i32, 3> = [0, 0, 0]
+    for i in 0 to 3 {
+        let zb: f64 = -3.4 + 1.5 * (i as f64)
+        let zs: f64 = 0.9 + 1.5 * (i as f64)
+        let on_b: Vec3 = vec3_add(vec3_add(origin, vec3_scale(down, -4.2)), vec3(0.0, 0.0, zb))
+        boxes[i] = world_add_body(&w, shape_box(0.5, 0.5, 0.5), vec3_add(on_b, vec3_scale(n, 0.5)), q, 30.0)
+        world_set_material(&w, boxes[i], mus[i], 0.0)
+        let on_s: Vec3 = vec3_add(vec3_add(origin, vec3_scale(down, -4.2)), vec3(0.0, 0.0, zs))
+        balls[i] = world_add_body(&w, shape_sphere(0.5), vec3_add(on_s, vec3_scale(n, 0.5)), quat_identity(), 30.0)
+        world_set_material(&w, balls[i], mus[i], 0.0)
+    }
+
+    let sr: array<f32, 3> = [0.20, 0.30, 0.95]
+    let sg: array<f32, 3> = [0.80, 0.95, 0.45]
+    let sb: array<f32, 3> = [1.00, 0.35, 0.90]
+    let g: Gfx = gfx_open(WIN_W, WIN_H, "RAMP - flow-physics")
+    let mut frame: i32 = 0
+    while frame < 100000 {
+        if !gfx_frame_pump(g) {
+            break
+        }
+        world_step_frame(&w, 1.0 / 30.0, 8)
+        viz_camera(0.5, 17.0, 9.5, 0.5, 1.2, 0.3)
+        viz_clear(0.05, 0.07, 0.13, 0.17, 0.21, 0.30)
+        # The ramp surface.
+        viz_box(vec3_add(origin, vec3_scale(n, -0.1)), q, 8.5, 0.1, 4.4, 0.40, 0.42, 0.50)
+        for i in 0 to 3 {
+            let t: f32 = (i as f32) / 2.0
+            viz_body(&w, boxes[i], 0.95 - 0.1 * t, 0.75 - 0.5 * t, 0.25 + 0.15 * t)
+            viz_body(&w, balls[i], sr[i], sg[i], sb[i])
+        }
+        viz_floor(0.0, 16.0, 16, 0.22, 0.26, 0.34, 0.30, 0.35, 0.46)
+        viz_finish(g)
+        gfx_draw_text(g, 8, 6, "RAMP 25 DEG", 2, 240, 240, 246)
+        gfx_draw_text(g, 8, WIN_H - 18, "BOXES AND SPHERES  FRICTION 0.1 0.3 0.8", 1, 160, 165, 180)
+        gfx_present(g)
+        frame = frame + 1
+    }
+    gfx_close(g)
+    return 0
+}

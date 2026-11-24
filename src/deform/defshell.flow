@@ -1,0 +1,1527 @@
+# @module deform.defshell
+# Shell deformation of a rigid-body car: a lightweight node-beam shell with plastic beams, built from any
+# triangle mesh (see deform.defmesh) and solved with the node-beam solver of softbody.sbworld in the body frame.
+#
+# What this is. A visual and physical shell approximation that is attached to a rigid chassis. The chassis keeps its
+# rigid-body dynamics. The shell is a few hundred to about two thousand nodes on the body surface plus a coarse inner
+# cage. Beams yield and keep a permanent set. Each node is also tied to its rest position in the chassis frame by an
+# elastic-plastic anchor, so the shell follows the chassis exactly and cannot drift. The shell dents, crumples and keeps
+# the damage, and it keeps a ledger of the plastic work.
+# What this is not. A full soft-body vehicle. The shell has no engine block, no drivetrain, no tires and no
+# mass distribution of its own (the chassis carries the mass). Parameters are plausible magnitudes taken from
+# thin-walled column theory. They are not fitted to any vehicle, see docs/shell-deformation.md.
+#
+# Two ways to load the shell.
+#  1. Shell-resolved contact (defSetPose, defSetVelocity, defAddPlane, defAddCylinder, defAddBox, defStep, defReaction).
+#     The shell nodes touch the static colliders themselves and the reaction on the chassis comes from the shell.
+#     The caller integrates the rigid body with that reaction. Crush distance, peak deceleration and plastic energy
+#     come out of the shell.
+#  2. Impulse deposit (defImpact). The rigid collision step stays as it is. The energy it removed from the car,
+#     J v - J^2 / (2 M), is spent as an indentation of the shell at the contact point.
+#
+# One model is alive at a time, because the node-beam solver keeps its state in module globals.
+# Frame: x forward, y up, z right, origin at the centre of mass, as in vehicle.hifi. Names carry a def prefix.
+
+import softbody.sbworld { sbInit, sbShutdown, sbAddNode, sbAddBeam, sbBeamSetPlastic, sbBeamSetBreak, sbSetNodeFlag, sbSetNodeRadius, sbSetGravity, sbSetStep, sbSetExternalForce, sbSetVelocityDamping, sbFinalize, sbStep, sbPosX, sbPosY, sbPosZ, sbVelX, sbVelY, sbVelZ, sbForceX, sbForceY, sbForceZ, sbMassArr, sbBeamN1, sbBeamN2, sbBeamRest, sbBeamRest0, sbBeamCount, sbBeamBroken, sbBrokenCount, sbPlasticEnergy, sbElasticEnergy, sbCritDt, sbCritDtEstimate, sbBeamForce, sbBeamLength, sbBeamKindArr, SB_FIXED }
+import deform.defmesh { DefMesh, DEF_MAT_WHEEL, DEF_MAT_GLASS, defMeshArea }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function free(p: ptr<void>) -> void
+}
+
+# ---- panels and zones -----------------------------------------------------------------------
+
+export const DEF_PANEL_BUMPER: i32 = 0
+export const DEF_PANEL_HOOD: i32 = 1
+export const DEF_PANEL_FENDER: i32 = 2
+export const DEF_PANEL_DOOR: i32 = 3
+export const DEF_PANEL_ROOF: i32 = 4
+export const DEF_PANEL_SILL: i32 = 5
+export const DEF_PANEL_TRUNK: i32 = 6
+export const DEF_PANEL_CABIN: i32 = 7
+
+export const DEF_ZONE_FRONT: i32 = 0
+export const DEF_ZONE_REAR: i32 = 1
+export const DEF_ZONE_LEFT: i32 = 2
+export const DEF_ZONE_RIGHT: i32 = 3
+export const DEF_ZONE_ROOF: i32 = 4
+
+const NPANEL: i32 = 8
+const MAXLOAD: i32 = 8
+const FOOT: i32 = 64
+const MAXCOL: i32 = 8
+
+export struct DefParams {
+    targetNodes: i32,
+    shellMass: f64,
+    cageMass: f64,
+    chassisMass: f64,
+    cell: f64,
+    frontFrac: f64,
+    rearFrac: f64,
+    kShell: f64,
+    kLink: f64,
+    kCage: f64,
+    shellYieldT: f64,
+    shellYieldC: f64,
+    cageYield: f64,
+    cageNose: f64,
+    cageRoot: f64,
+    hardening: f64,
+    linkHardening: f64,
+    linkTension: f64,
+    cageTension: f64,
+    shellMinFrac: f64,
+    cageMinFrac: f64,
+    zetaShell: f64,
+    zetaCage: f64,
+    anchorK: f64,
+    anchorYield: f64,
+    anchorHardening: f64,
+    breakFactor: f64,
+    contactK: f64,
+    contactZeta: f64,
+    contactMu: f64,
+    footprint: f64,
+    loadStiff: f64,
+    loadForceCap: f64,
+    dtMax: f64,
+    deadband: f64
+}
+
+# Defaults. The crumple-zone yield force per cage chain is the mean crush force of a thin-walled square steel
+# column (Wierzbicki and Abramowicz 1983: Pm = 52.22 M0 (c/t)^(1/3), M0 = sigma0 t^2 / 4) with sigma0 = 350 MPa,
+# c = 60 mm and t = 1.5 mm, which is 30 kN. The panel yield forces are small enough to give dents of a few
+# millimetres under a hand load and are not fitted to a measurement.
+export function defParamsDefault() -> DefParams {
+    return DefParams {
+        targetNodes: 1200, shellMass: 180.0, cageMass: 60.0, chassisMass: 1480.0, cell: 0.3,
+        frontFrac: 0.22, rearFrac: 0.18,
+        kShell: 4.0e4, kLink: 2.0e5, kCage: 2.0e6,
+        shellYieldT: 500.0, shellYieldC: 300.0, cageYield: 30000.0, cageNose: 0.6, cageRoot: 1.6, hardening: 0.04, linkHardening: 0.5, linkTension: 1.0, cageTension: 1.0,
+        shellMinFrac: 0.25, cageMinFrac: 0.2, zetaShell: 0.25, zetaCage: 0.35,
+        anchorK: 3.0e4, anchorYield: 250.0, anchorHardening: 12.0, breakFactor: 8.0,
+        contactK: 4.0e5, contactZeta: 0.3, contactMu: 0.3,
+        footprint: 0.3, loadStiff: 1.5e6, loadForceCap: 6.0e5,
+        dtMax: 2.0e-4, deadband: 5.0e-4
+    }
+}
+
+export struct DefModel {
+    ok: bool,
+    nShell: i32,
+    nCage: i32,
+    nNodes: i32,
+    nBeams: i32,
+    nFixed: i32,
+    h: f64,
+    dtSub: f64,
+    critDt: f64,
+    x0: ptr<f64>,
+    panel: ptr<i32>,
+    zoneMask: ptr<i32>,
+    damage: ptr<f64>,
+    anchorS: ptr<f64>,
+    anchorK: ptr<f64>,
+    anchorFy: ptr<f64>,
+    ex: ptr<f64>,
+    zoneCount: ptr<i32>,
+    zoneDamage: ptr<f64>,
+    ld: ptr<f64>,
+    ldI: ptr<i32>,
+    lw: ptr<f64>,
+    col: ptr<f64>,
+    st: ptr<f64>,
+    nbShellShell: i32,
+    xMin: f64, xMax: f64, yMin: f64, yMax: f64, zMin: f64, zMax: f64,
+    frontX: f64, rearX: f64,
+    par: DefParams
+}
+
+# Scalar state slots in DefModel.st.
+const S_TIME: i32 = 0
+const S_APLASTIC: i32 = 1
+const S_IMPACTS: i32 = 2
+const S_EABS: i32 = 3
+const S_ECAP: i32 = 4
+const S_ACTIVE: i32 = 5
+const S_GX: i32 = 6
+const S_GY: i32 = 7
+const S_GZ: i32 = 8
+const S_PX: i32 = 9
+const S_VX: i32 = 12
+const S_OX: i32 = 15
+const S_ROT: i32 = 18
+const S_RX: i32 = 27
+const S_TX: i32 = 30
+const S_NCOL: i32 = 33
+const S_STEPS: i32 = 34
+const S_CONTACT: i32 = 35
+const S_PEAKF: i32 = 36
+export const DEF_S_STEPS: i32 = 34
+export const DEF_S_CONTACT: i32 = 35
+export const DEF_S_PEAKF: i32 = 36
+export const DEF_S_TIME: i32 = 0
+export const DEF_S_IMPACTS: i32 = 2
+export const DEF_S_EABS: i32 = 3
+const S_QUIET: i32 = 37
+const S_EIN: i32 = 38
+const S_COUNT: i32 = 48
+
+# Load slots: ld[l * 16 + k]
+const L_STATE: i32 = 0
+const L_NX: i32 = 1
+const L_NY: i32 = 2
+const L_NZ: i32 = 3
+const L_E: i32 = 4
+const L_W: i32 = 5
+const L_TGT: i32 = 6
+const L_DEPTH: i32 = 7
+const L_VIND: i32 = 8
+const L_STALL: i32 = 9
+const L_FORCE: i32 = 10
+const L_COUNT: i32 = 16
+
+# Footprint depth (m) and work (J) of the impact load that finished last.
+export function defLastDepth(m: DefModel) -> f64 {
+    return m.st[46]
+}
+
+export function defLastWork(m: DefModel) -> f64 {
+    return m.st[47]
+}
+
+export function defStat(m: DefModel, i: i32) -> f64 {
+    return m.st[i]
+}
+
+function dAbs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+function dMin(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+function dMax(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+function if_sign(x: f64) -> f64 {
+    if x < 0.0 {
+        return -1.0
+    }
+    return 1.0
+}
+
+function dClamp(x: f64, a: f64, b: f64) -> f64 {
+    if x < a {
+        return a
+    }
+    if x > b {
+        return b
+    }
+    return x
+}
+
+# ---- build ----------------------------------------------------------------------------------
+
+function dZoneX(m: f64, xMin: f64, xMax: f64, fF: f64, rF: f64) -> i32 {
+    # 1 front crumple, 2 rear crumple, 0 passenger cell
+    let l: f64 = xMax - xMin
+    if m > xMax - fF * l {
+        return 1
+    }
+    if m < xMin + rF * l {
+        return 2
+    }
+    return 0
+}
+
+function dPanelOf(x: f64, y: f64, z: f64, xMin: f64, xMax: f64, yMin: f64, yMax: f64, halfW: f64, zone: i32) -> i32 {
+    let ty: f64 = (y - yMin) / (yMax - yMin)
+    let sz: f64 = dAbs(z) / halfW
+    if zone == 1 {
+        if ty < 0.45 or x > xMax - 0.22 and ty < 0.6 {
+            return DEF_PANEL_BUMPER
+        }
+        if ty > 0.55 and sz < 0.85 {
+            return DEF_PANEL_HOOD
+        }
+        return DEF_PANEL_FENDER
+    }
+    if zone == 2 {
+        if ty < 0.45 or x < xMin + 0.22 and ty < 0.6 {
+            return DEF_PANEL_BUMPER
+        }
+        if ty > 0.55 and sz < 0.85 {
+            return DEF_PANEL_TRUNK
+        }
+        return DEF_PANEL_FENDER
+    }
+    if ty > 0.82 {
+        return DEF_PANEL_ROOF
+    }
+    if ty < 0.3 {
+        return DEF_PANEL_SILL
+    }
+    if sz > 0.7 and ty < 0.8 {
+        return DEF_PANEL_DOOR
+    }
+    return DEF_PANEL_CABIN
+}
+
+# Compression yield force of a shell-to-cage link by panel, N. These are the strengths of a panel against being
+# pushed in. The sill and the passenger cell sides are strong, the hood and the boot lid weak.
+function dPanelYield(panel: i32) -> f64 {
+    if panel == DEF_PANEL_BUMPER { return 2500.0 }
+    if panel == DEF_PANEL_HOOD { return 900.0 }
+    if panel == DEF_PANEL_FENDER { return 1800.0 }
+    if panel == DEF_PANEL_DOOR { return 2500.0 }
+    if panel == DEF_PANEL_ROOF { return 3500.0 }
+    if panel == DEF_PANEL_SILL { return 9000.0 }
+    if panel == DEF_PANEL_TRUNK { return 900.0 }
+    return 4000.0
+}
+
+function dPanelPanel(panel: i32) -> f64 {
+    # factor on the shell-to-shell panel strength
+    if panel == DEF_PANEL_HOOD or panel == DEF_PANEL_TRUNK { return 0.7 }
+    if panel == DEF_PANEL_ROOF { return 1.3 }
+    if panel == DEF_PANEL_SILL { return 2.0 }
+    if panel == DEF_PANEL_BUMPER { return 1.4 }
+    return 1.0
+}
+
+# Mirror snap for the nodes lo to hi of the position array. A node whose mirror image (x, y, -z) lies within sqrt(tol2)
+# of another node is paired with it and both take the mean position, and a node near the centre line is put on it.
+# A mirror-symmetric mesh then gives an exactly symmetric shell, and a mesh that is nearly symmetric loses only the
+# part of its asymmetry that is below the tolerance (0.3 h for shell nodes, 0.4 of a cage cell for cage nodes).
+function dMirrorSnap(pos: ptr<f64>, lo: i32, hi: i32, tol2: f64) -> void {
+    for i in lo to hi {
+        let mut bj: i32 = -1
+        let mut bd: f64 = tol2
+        for j in lo to hi {
+            let dx: f64 = pos[i * 3] - pos[j * 3]
+            let dy: f64 = pos[i * 3 + 1] - pos[j * 3 + 1]
+            let dz: f64 = pos[i * 3 + 2] + pos[j * 3 + 2]
+            let q: f64 = dx * dx + dy * dy + dz * dz
+            if q < bd {
+                bd = q
+                bj = j
+            }
+        }
+        if bj > i {
+            let mx: f64 = 0.5 * (pos[i * 3] + pos[bj * 3])
+            let my: f64 = 0.5 * (pos[i * 3 + 1] + pos[bj * 3 + 1])
+            let mz: f64 = 0.5 * (dAbs(pos[i * 3 + 2]) + dAbs(pos[bj * 3 + 2]))
+            let sg: f64 = if_sign(pos[i * 3 + 2])
+            pos[i * 3] = mx
+            pos[bj * 3] = mx
+            pos[i * 3 + 1] = my
+            pos[bj * 3 + 1] = my
+            pos[i * 3 + 2] = sg * mz
+            pos[bj * 3 + 2] = 0.0 - sg * mz
+        } elif bj == i {
+            pos[i * 3 + 2] = 0.0
+        }
+    }
+}
+
+# Builds the shell from a mesh. The mesh vertices whose material is not wheel are clustered on a grid whose
+# cell size is chosen so that the node count is near params.targetNodes.
+export function defBuild(mesh: DefMesh, par: DefParams) -> DefModel {
+    # bounds of the deformable vertices
+    let mut x0: f64 = 1.0e30
+    let mut y0: f64 = 1.0e30
+    let mut z0: f64 = 1.0e30
+    let mut x1: f64 = -1.0e30
+    let mut y1: f64 = -1.0e30
+    let mut z1: f64 = -1.0e30
+    for i in 0 to mesh.nv {
+        if mesh.mat[i] != DEF_MAT_WHEEL {
+            let x: f64 = mesh.pos[i * 3] as f64
+            let y: f64 = mesh.pos[i * 3 + 1] as f64
+            let z: f64 = mesh.pos[i * 3 + 2] as f64
+            x0 = dMin(x0, x)
+            x1 = dMax(x1, x)
+            y0 = dMin(y0, y)
+            y1 = dMax(y1, y)
+            z0 = dMin(z0, z)
+            z1 = dMax(z1, z)
+        }
+    }
+    # The z grid is symmetric about z = 0 (a cell centre lies on the centre line), so a mirror-symmetric mesh gives a
+    # mirror-symmetric shell. The cage plan grid uses the same rule.
+    let zext: f64 = dMax(dAbs(z0), dAbs(z1))
+    let area: f64 = defMeshArea(mesh)
+    let mut h: f64 = sqrt(area / (par.targetNodes as f64))
+    # grid clustering, the cell grows until the node count fits
+    let mut ns: i32 = 0
+    let mut cellOf: ptr<i32> = null
+    let mut dimX: i32 = 1
+    let mut dimY: i32 = 1
+    let mut dimZ: i32 = 1
+    let mut tries: i32 = 0
+    let mut zs0: f64 = z0
+    while tries < 40 {
+        dimX = ((x1 - x0) / h) as i32 + 2
+        dimY = ((y1 - y0) / h) as i32 + 2
+        let nhs: i32 = (zext / h) as i32 + 1
+        zs0 = 0.0 - ((nhs as f64) + 0.5) * h
+        dimZ = 2 * nhs + 2
+        let n: i32 = dimX * dimY * dimZ
+        if cellOf != null {
+            free(cellOf as ptr<void>)
+        }
+        cellOf = calloc(n as i64, 4) as ptr<i32>
+        let mut cnt: i32 = 0
+        for i in 0 to mesh.nv {
+            if mesh.mat[i] != DEF_MAT_WHEEL {
+                let ix: i32 = (((mesh.pos[i * 3] as f64) - x0) / h) as i32
+                let iy: i32 = (((mesh.pos[i * 3 + 1] as f64) - y0) / h) as i32
+                let iz: i32 = (((mesh.pos[i * 3 + 2] as f64) - zs0) / h) as i32
+                let c: i32 = (ix * dimY + iy) * dimZ + iz
+                if cellOf[c] == 0 {
+                    cellOf[c] = 1
+                    cnt = cnt + 1
+                }
+            }
+        }
+        ns = cnt
+        if (cnt as f64) <= (par.targetNodes as f64) * 1.1 {
+            tries = 100
+        } else {
+            h = h * 1.06
+            tries = tries + 1
+        }
+    }
+    # shell node positions: centroid of the vertices of each cell
+    let ncell: i32 = dimX * dimY * dimZ
+    let sx: ptr<f64> = calloc((ncell * 4) as i64, 8) as ptr<f64>
+    for c in 0 to ncell {
+        cellOf[c] = 0
+    }
+    for i in 0 to mesh.nv {
+        if mesh.mat[i] != DEF_MAT_WHEEL {
+            let px: f64 = mesh.pos[i * 3] as f64
+            let py: f64 = mesh.pos[i * 3 + 1] as f64
+            let pz: f64 = mesh.pos[i * 3 + 2] as f64
+            let c: i32 = (((px - x0) / h) as i32 * dimY + ((py - y0) / h) as i32) * dimZ + ((pz - zs0) / h) as i32
+            sx[c * 4] = sx[c * 4] + px
+            sx[c * 4 + 1] = sx[c * 4 + 1] + py
+            sx[c * 4 + 2] = sx[c * 4 + 2] + pz
+            sx[c * 4 + 3] = sx[c * 4 + 3] + 1.0
+        }
+    }
+    let halfW: f64 = dMax(dAbs(z0), dAbs(z1))
+    let maxN: i32 = ns + 700
+    let pos: ptr<f64> = calloc((maxN * 3) as i64, 8) as ptr<f64>
+    let mut n: i32 = 0
+    for c in 0 to ncell {
+        if sx[c * 4 + 3] > 0.5 {
+            pos[n * 3] = sx[c * 4] / sx[c * 4 + 3]
+            pos[n * 3 + 1] = sx[c * 4 + 1] / sx[c * 4 + 3]
+            pos[n * 3 + 2] = sx[c * 4 + 2] / sx[c * 4 + 3]
+            n = n + 1
+        }
+    }
+    ns = n
+    dMirrorSnap(pos, 0, ns, 0.09 * h * h)
+    free(sx as ptr<void>)
+    free(cellOf as ptr<void>)
+    # inner cage: one column per cell of the plan grid, one or two nodes in each
+    let cs: f64 = par.cell
+    let cx: i32 = ((x1 - x0) / cs) as i32 + 1
+    let nhc: i32 = (zext / cs) as i32 + 1
+    let czs0: f64 = 0.0 - ((nhc as f64) + 0.5) * cs
+    let cz: i32 = 2 * nhc + 1
+    let cmin: ptr<f64> = calloc((cx * cz) as i64, 8) as ptr<f64>
+    let cmax: ptr<f64> = calloc((cx * cz) as i64, 8) as ptr<f64>
+    let ccnt: ptr<i32> = calloc((cx * cz) as i64, 4) as ptr<i32>
+    for i in 0 to cx * cz {
+        cmin[i] = 1.0e30
+        cmax[i] = -1.0e30
+    }
+    for i in 0 to mesh.nv {
+        if mesh.mat[i] != DEF_MAT_WHEEL {
+            let ix: i32 = (((mesh.pos[i * 3] as f64) - x0) / cs) as i32
+            let iz: i32 = (((mesh.pos[i * 3 + 2] as f64) - czs0) / cs) as i32
+            let y: f64 = mesh.pos[i * 3 + 1] as f64
+            # the statistics of a column and of its mirror image are pooled, so the cage is mirror symmetric
+            let c: i32 = ix * cz + iz
+            let cm: i32 = ix * cz + (cz - 1 - iz)
+            cmin[c] = dMin(cmin[c], y)
+            cmax[c] = dMax(cmax[c], y)
+            ccnt[c] = ccnt[c] + 1
+            cmin[cm] = dMin(cmin[cm], y)
+            cmax[cm] = dMax(cmax[cm], y)
+            ccnt[cm] = ccnt[cm] + 1
+        }
+    }
+    let mut nc: i32 = 0
+    for ix in 0 to cx {
+        for iz in 0 to cz {
+            let c: i32 = ix * cz + iz
+            if ccnt[c] >= 3 and cmax[c] - cmin[c] > 0.12 {
+                let hh: f64 = cmax[c] - cmin[c]
+                let px: f64 = x0 + ((ix as f64) + 0.5) * cs
+                let pz: f64 = czs0 + ((iz as f64) + 0.5) * cs
+                if hh > 0.45 {
+                    let k: i32 = ns + nc
+                    pos[k * 3] = px
+                    pos[k * 3 + 1] = cmin[c] + 0.25 * hh
+                    pos[k * 3 + 2] = pz
+                    nc = nc + 1
+                    let k2: i32 = ns + nc
+                    pos[k2 * 3] = px
+                    pos[k2 * 3 + 1] = cmin[c] + 0.75 * hh
+                    pos[k2 * 3 + 2] = pz
+                    nc = nc + 1
+                } else {
+                    let k: i32 = ns + nc
+                    pos[k * 3] = px
+                    pos[k * 3 + 1] = cmin[c] + 0.5 * hh
+                    pos[k * 3 + 2] = pz
+                    nc = nc + 1
+                }
+            }
+        }
+    }
+    free(cmin as ptr<void>)
+    free(cmax as ptr<void>)
+    free(ccnt as ptr<void>)
+    dMirrorSnap(pos, ns, ns + nc, 0.16 * cs * cs)
+    let nn: i32 = ns + nc
+    # classification
+    let panel: ptr<i32> = calloc(nn as i64, 4) as ptr<i32>
+    let zoneMask: ptr<i32> = calloc(nn as i64, 4) as ptr<i32>
+    let zoneX: ptr<i32> = calloc(nn as i64, 4) as ptr<i32>
+    let zc: ptr<i32> = calloc(8, 4) as ptr<i32>
+    for i in 0 to nn {
+        let x: f64 = pos[i * 3]
+        let y: f64 = pos[i * 3 + 1]
+        let z: f64 = pos[i * 3 + 2]
+        let zx: i32 = dZoneX(x, x0, x1, par.frontFrac, par.rearFrac)
+        zoneX[i] = zx
+        panel[i] = dPanelOf(x, y, z, x0, x1, y0, y1, halfW, zx)
+        let mut mk: i32 = 0
+        if zx == 1 { mk = mk + 1 }
+        if zx == 2 { mk = mk + 2 }
+        if zx == 0 {
+            if z < 0.0 - 0.55 * halfW { mk = mk + 4 }
+            if z > 0.55 * halfW { mk = mk + 8 }
+            if (y - y0) / (y1 - y0) > 0.82 { mk = mk + 16 }
+        }
+        zoneMask[i] = mk
+        if i < ns {
+            for q in 0 to 5 {
+                if (mk & (1 << q)) != 0 {
+                    zc[q] = zc[q] + 1
+                }
+            }
+        }
+    }
+    # beams, collected first so that the solver can be sized exactly
+    let maxB: i32 = nn * 16
+    let ba: ptr<i32> = calloc(maxB as i64, 4) as ptr<i32>
+    let bb: ptr<i32> = calloc(maxB as i64, 4) as ptr<i32>
+    let bt: ptr<i32> = calloc(maxB as i64, 4) as ptr<i32>
+    let mut nb: i32 = 0
+    let r2: f64 = 1.55 * 1.55 * h * h
+    for i in 0 to ns {
+        for j in i + 1 to ns {
+            let dx: f64 = pos[i * 3] - pos[j * 3]
+            let dy: f64 = pos[i * 3 + 1] - pos[j * 3 + 1]
+            let dz: f64 = pos[i * 3 + 2] - pos[j * 3 + 2]
+            if dx * dx + dy * dy + dz * dz < r2 and nb < maxB - 1 {
+                ba[nb] = i
+                bb[nb] = j
+                bt[nb] = 0
+                nb = nb + 1
+            }
+        }
+    }
+    let nbSS: i32 = nb
+    # shell to cage: the two nearest cage nodes
+    for i in 0 to ns {
+        let mut d1: f64 = 1.0e30
+        let mut d2: f64 = 1.0e30
+        let mut j1: i32 = -1
+        let mut j2: i32 = -1
+        for j in ns to nn {
+            let dx: f64 = pos[i * 3] - pos[j * 3]
+            let dy: f64 = pos[i * 3 + 1] - pos[j * 3 + 1]
+            let dz: f64 = pos[i * 3 + 2] - pos[j * 3 + 2]
+            let d: f64 = dx * dx + dy * dy + dz * dz
+            if d < d1 {
+                d2 = d1
+                j2 = j1
+                d1 = d
+                j1 = j
+            } elif d < d2 {
+                d2 = d
+                j2 = j
+            }
+        }
+        # every cage node at most as far as the second nearest (within round-off), so that equal distances in a mirror
+        # symmetric layout give mirror symmetric links
+        if j1 >= 0 {
+            let lim: f64 = d2 * (1.0 + 1.0e-9) + 1.0e-12
+            for j in ns to nn {
+                let dx: f64 = pos[i * 3] - pos[j * 3]
+                let dy: f64 = pos[i * 3 + 1] - pos[j * 3 + 1]
+                let dz: f64 = pos[i * 3 + 2] - pos[j * 3 + 2]
+                if dx * dx + dy * dy + dz * dz <= lim and nb < maxB - 2 {
+                    ba[nb] = i
+                    bb[nb] = j
+                    bt[nb] = 1
+                    nb = nb + 1
+                }
+            }
+        }
+    }
+    # cage to cage
+    let rc: f64 = 1.5 * cs
+    for i in ns to nn {
+        for j in i + 1 to nn {
+            let dx: f64 = pos[i * 3] - pos[j * 3]
+            let dy: f64 = pos[i * 3 + 1] - pos[j * 3 + 1]
+            let dz: f64 = pos[i * 3 + 2] - pos[j * 3 + 2]
+            if dx * dx + dy * dy + dz * dz < rc * rc and (zoneX[i] != 0 or zoneX[j] != 0) and nb < maxB - 1 {
+                ba[nb] = i
+                bb[nb] = j
+                bt[nb] = 2
+                nb = nb + 1
+            }
+        }
+    }
+    # a cage chain that crosses from the cell into a crumple zone is kept, chains inside the cell are not needed
+    # because those nodes are fixed.
+    sbInit(nn + 4, nb + 8, 4, 1)
+    let nd: ptr<f64> = calloc(nn as i64, 8) as ptr<f64>
+    let sMass: f64 = par.shellMass / (ns as f64)
+    let mut nFree: i32 = 0
+    for i in ns to nn {
+        if zoneX[i] != 0 {
+            nFree = nFree + 1
+        }
+    }
+    let cMass: f64 = par.cageMass / (dMax(1.0, nFree as f64))
+    let mut nFixed: i32 = 0
+    for i in 0 to nn {
+        let mut mass: f64 = sMass
+        if i >= ns {
+            mass = cMass
+        }
+        if i >= ns and zoneX[i] == 0 {
+            mass = 1.0
+        }
+        let id: i32 = sbAddNode(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2], mass)
+        sbSetNodeRadius(id, 0.01)
+        if i >= ns and zoneX[i] == 0 {
+            sbSetNodeFlag(id, SB_FIXED)
+            nFixed = nFixed + 1
+        }
+    }
+    let mut kmax: f64 = 0.0
+    # Damping is limited so that the dampers of all beams on a node together stay inside the explicit stability
+    # limit: the sum of c dt / m over the beams of a node is kept under 0.4.
+    let deg: ptr<i32> = calloc(nn as i64, 4) as ptr<i32>
+    for b in 0 to nb {
+        deg[ba[b]] = deg[ba[b]] + 1
+        deg[bb[b]] = deg[bb[b]] + 1
+    }
+    for b in 0 to nb {
+        let i: i32 = ba[b]
+        let j: i32 = bb[b]
+        let mi: f64 = sbMassArr()[i]
+        let mj: f64 = sbMassArr()[j]
+        let fixedBoth: bool = i >= ns and j >= ns and zoneX[i] == 0 and zoneX[j] == 0
+        if !fixedBoth {
+            let t: i32 = bt[b]
+            let mut k: f64 = par.kShell
+            let mut z: f64 = par.zetaShell
+            if t == 1 {
+                k = par.kLink
+            }
+            if t == 2 {
+                k = par.kCage
+                z = par.zetaCage
+            }
+            let mred: f64 = dMin(mi, mj)
+            let mut c: f64 = 2.0 * z * sqrt(k * mred)
+            c = dMin(c, 0.4 * mi / (par.dtMax * (deg[i] as f64)))
+            c = dMin(c, 0.4 * mj / (par.dtMax * (deg[j] as f64)))
+            let id: i32 = sbAddBeam(i, j, k, c)
+            let pi: i32 = panel[i]
+            if t == 0 {
+                let f: f64 = dPanelPanel(pi)
+                sbBeamSetPlastic(id, par.shellYieldT * f, par.shellYieldC * f, par.hardening, par.shellMinFrac)
+                sbBeamSetBreak(id, par.shellYieldT * f * par.breakFactor)
+            } elif t == 1 {
+                # strength rises from the end of the car to the root of the crumple zone, as for the cage chains
+                let sx: f64 = pos[i * 3]
+                let lenL: f64 = x1 - x0
+                let mut sdl: f64 = 1.0
+                if zoneX[i] == 1 {
+                    sdl = dClamp((x1 - sx) / (par.frontFrac * lenL), 0.0, 1.0)
+                }
+                if zoneX[i] == 2 {
+                    sdl = dClamp((sx - x0) / (par.rearFrac * lenL), 0.0, 1.0)
+                }
+                let mut zf: f64 = 1.0
+                if zoneX[i] != 0 {
+                    zf = par.cageNose + (par.cageRoot - par.cageNose) * sdl
+                }
+                let y: f64 = dPanelYield(pi) * zf
+                let mut yt: f64 = y * par.linkTension
+                if zoneX[bb[b]] == 0 {
+                    # onto the fixed cell: the link is strong in the cell zones and keeps the cell from deforming
+                    yt = y * (par.linkTension + 0.5)
+                }
+                sbBeamSetPlastic(id, yt, y, par.linkHardening, par.shellMinFrac)
+                sbBeamSetBreak(id, yt * par.breakFactor)
+            } else {
+                # The crumple zone is soft at the outer end and stiff at the root where the rails thicken, so the
+                # yield force rises linearly with the distance from the end of the car.
+                let mx: f64 = 0.5 * (pos[i * 3] + pos[j * 3])
+                let lenX: f64 = x1 - x0
+                let mut sd: f64 = (mx - x0) / (par.rearFrac * lenX)
+                if mx > x0 + 0.5 * lenX {
+                    sd = (x1 - mx) / (par.frontFrac * lenX)
+                }
+                sd = dClamp(sd, 0.0, 1.0)
+                let cy: f64 = par.cageYield * (par.cageNose + (par.cageRoot - par.cageNose) * sd)
+                sbBeamSetPlastic(id, cy * par.cageTension, cy, par.hardening, par.cageMinFrac)
+                sbBeamSetBreak(id, cy * 6.0)
+            }
+            kmax = dMax(kmax, k)
+        }
+    }
+    sbSetGravity(0.0, 0.0, 0.0)
+    sbSetVelocityDamping(0.0)
+    let crit: f64 = sbFinalize()
+    let nBeams: i32 = sbBeamCount()
+    sbSetStep(par.dtMax)
+    # per-node attribute arrays
+    let x0a: ptr<f64> = calloc((nn * 3) as i64, 8) as ptr<f64>
+    for i in 0 to nn * 3 {
+        x0a[i] = pos[i]
+    }
+    let anS: ptr<f64> = calloc((nn * 3) as i64, 8) as ptr<f64>
+    let anK: ptr<f64> = calloc(nn as i64, 8) as ptr<f64>
+    let anF: ptr<f64> = calloc(nn as i64, 8) as ptr<f64>
+    for i in 0 to nn {
+        anK[i] = par.anchorK
+        anF[i] = par.anchorYield
+        if i >= ns {
+            anF[i] = par.anchorYield * 4.0
+        }
+    }
+    free(pos as ptr<void>)
+    free(ba as ptr<void>)
+    free(bb as ptr<void>)
+    free(bt as ptr<void>)
+    free(nd as ptr<void>)
+    free(zoneX as ptr<void>)
+    free(deg as ptr<void>)
+    let st: ptr<f64> = calloc(S_COUNT as i64, 8) as ptr<f64>
+    st[S_GY] = 0.0 - 9.81
+    st[S_ROT] = 1.0
+    st[S_ROT + 4] = 1.0
+    st[S_ROT + 8] = 1.0
+    # critical step: beams and anchors from the solver, plus the contact penalty of the colliders
+    let mut mmin: f64 = 1.0e30
+    for i in 0 to nn {
+        if sbMassArr()[i] > 0.0 and i < ns {
+            mmin = dMin(mmin, sbMassArr()[i])
+        }
+    }
+    let wc: f64 = sqrt(par.contactK * 2.0 / mmin)
+    let est: f64 = dMin(sbCritDt(), 2.0 / wc)
+    let zd: ptr<f64> = calloc(8, 8) as ptr<f64>
+    return DefModel {
+        ok: true, nShell: ns, nCage: nc, nNodes: nn, nBeams: nBeams, nFixed: nFixed, h: h,
+        dtSub: par.dtMax, critDt: est,
+        x0: x0a, panel: panel, zoneMask: zoneMask, damage: calloc(nn as i64, 8) as ptr<f64>,
+        anchorS: anS, anchorK: anK, anchorFy: anF, ex: calloc((nn * 3) as i64, 8) as ptr<f64>,
+        zoneCount: zc, zoneDamage: zd,
+        ld: calloc((MAXLOAD * L_COUNT) as i64, 8) as ptr<f64>,
+        ldI: calloc((MAXLOAD * (FOOT + 1)) as i64, 4) as ptr<i32>,
+        lw: calloc((MAXLOAD * FOOT * 4) as i64, 8) as ptr<f64>,
+        col: calloc((MAXCOL * 12) as i64, 8) as ptr<f64>,
+        st: st, nbShellShell: nbSS,
+        xMin: x0, xMax: x1, yMin: y0, yMax: y1, zMin: z0, zMax: z1,
+        frontX: x1 - par.frontFrac * (x1 - x0), rearX: x0 + par.rearFrac * (x1 - x0),
+        par: par
+    }
+}
+
+export function defRelease(m: DefModel) -> void {
+    sbShutdown()
+}
+
+# ---- frame, colliders ----------------------------------------------------------------------
+
+# Effective gravity in body axes, g_body - a_chassis, for the pseudo force on every node.
+export function defSetFrameAccel(m: DefModel, gx: f64, gy: f64, gz: f64) -> void {
+    m.st[S_GX] = gx
+    m.st[S_GY] = gy
+    m.st[S_GZ] = gz
+}
+
+# Pose of the chassis in the world: position of the body origin and the rotation matrix body to world, row major.
+export function defSetPose(m: DefModel, px: f64, py: f64, pz: f64, rot: ptr<f64>) -> void {
+    m.st[S_PX] = px
+    m.st[S_PX + 1] = py
+    m.st[S_PX + 2] = pz
+    for i in 0 to 9 {
+        m.st[S_ROT + i] = rot[i]
+    }
+}
+
+# Pose for a planar car: yaw about +Y (body x goes to (cos, 0, -sin)).
+export function defSetPosePlanar(m: DefModel, px: f64, py: f64, pz: f64, yaw: f64) -> void {
+    let c: f64 = cos(yaw)
+    let s: f64 = sin(yaw)
+    m.st[S_PX] = px
+    m.st[S_PX + 1] = py
+    m.st[S_PX + 2] = pz
+    m.st[S_ROT + 0] = c
+    m.st[S_ROT + 1] = 0.0
+    m.st[S_ROT + 2] = s
+    m.st[S_ROT + 3] = 0.0
+    m.st[S_ROT + 4] = 1.0
+    m.st[S_ROT + 5] = 0.0
+    m.st[S_ROT + 6] = 0.0 - s
+    m.st[S_ROT + 7] = 0.0
+    m.st[S_ROT + 8] = c
+}
+
+# Chassis velocity and angular velocity in the world frame, used for the contact damping of the nodes.
+export function defSetVelocity(m: DefModel, vx: f64, vy: f64, vz: f64, wx: f64, wy: f64, wz: f64) -> void {
+    m.st[S_VX] = vx
+    m.st[S_VX + 1] = vy
+    m.st[S_VX + 2] = vz
+    m.st[S_OX] = wx
+    m.st[S_OX + 1] = wy
+    m.st[S_OX + 2] = wz
+}
+
+export function defClearColliders(m: DefModel) -> void {
+    m.st[S_NCOL] = 0.0
+}
+
+function dAddCol(m: DefModel, kind: i32, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64) -> i32 {
+    let n: i32 = m.st[S_NCOL] as i32
+    if n >= MAXCOL {
+        return -1
+    }
+    let o: i32 = n * 12
+    m.col[o] = kind as f64
+    m.col[o + 1] = a
+    m.col[o + 2] = b
+    m.col[o + 3] = c
+    m.col[o + 4] = d
+    m.col[o + 5] = e
+    m.col[o + 6] = f
+    m.col[o + 7] = g
+    m.col[o + 8] = h
+    m.st[S_NCOL] = (n + 1) as f64
+    return n
+}
+
+# Plane n . p = d with unit normal n pointing into the solid. The solid fills n . p >= d. A node touches it when
+# n . p + radius > d.
+export function defAddPlane(m: DefModel, nx: f64, ny: f64, nz: f64, d: f64) -> i32 {
+    let l: f64 = sqrt(nx * nx + ny * ny + nz * nz)
+    return dAddCol(m, 0, nx / l, ny / l, nz / l, d, 0.0, 0.0, 0.0, 0.0)
+}
+
+# Vertical cylinder (a tree trunk) with axis through (cx, cz), radius r, from the ground to the height top.
+export function defAddCylinder(m: DefModel, cx: f64, cz: f64, r: f64, top: f64) -> i32 {
+    return dAddCol(m, 1, cx, cz, r, top, 0.0, 0.0, 0.0, 0.0)
+}
+
+# Box with centre (cx, cy, cz), half extents (hx, hy, hz), turned by yaw about +Y.
+export function defAddBox(m: DefModel, cx: f64, cy: f64, cz: f64, hx: f64, hy: f64, hz: f64, yaw: f64) -> i32 {
+    return dAddCol(m, 2, cx, cy, cz, hx, hy, hz, yaw, 0.0)
+}
+
+# ---- impacts (impulse deposit) -----------------------------------------------------------
+
+# Energy that a collision impulse J removes from a body of mass M that meets the obstacle at normal speed v:
+# the kinetic energy before minus the kinetic energy after, M v^2 / 2 - M (v - J / M)^2 / 2 = J v - J^2 / (2 M).
+# It does not depend on the restitution, which sits inside J (Goldsmith, Impact, 1960; Brach, Mechanical Impact Dynamics, 1991).
+export function defImpactEnergy(impulse: f64, speed: f64, mass: f64) -> f64 {
+    return dMax(0.0, impulse * speed - impulse * impulse / (2.0 * mass))
+}
+
+# Deposits a contact impulse on the shell. point is the contact point in body axes, normal the unit normal that
+# points from the obstacle into the car (outward from the car surface at the contact), impulse the size of the
+# normal impulse in N s, relative_speed the closing speed along the normal before the contact step in m/s and dt the
+# step of the contact solver. The footprint is a Gaussian weight over the shell nodes inside the footprint radius.
+# The energy defImpactEnergy is spent as an indentation of the footprint along -normal, driven at the closing speed
+# between 1 and 10 m/s by a stiff loader that stops when the work equals the energy or the structure stalls it.
+# Returns the energy budget in J. The call is cheap, the shell moves in defStep.
+export function defImpact(m: DefModel, px: f64, py: f64, pz: f64, nx: f64, ny: f64, nz: f64, impulse: f64, speed: f64, dt: f64) -> f64 {
+    return defImpactArea(m, px, py, pz, nx, ny, nz, impulse, speed, dt, m.par.footprint)
+}
+
+export function defImpactArea(m: DefModel, px: f64, py: f64, pz: f64, nx: f64, ny: f64, nz: f64, impulse: f64, speed: f64, dt: f64, radius: f64) -> f64 {
+    let e: f64 = defImpactEnergy(impulse, speed, m.par.chassisMass)
+    m.st[S_IMPACTS] = m.st[S_IMPACTS] + 1.0
+    m.st[S_EIN] = m.st[S_EIN] + e
+    if e <= 0.0 {
+        return 0.0
+    }
+    # free slot
+    let mut slot: i32 = -1
+    for l in 0 to MAXLOAD {
+        if slot < 0 and m.ld[l * L_COUNT + L_STATE] < 0.5 {
+            slot = l
+        }
+    }
+    if slot < 0 {
+        # all slots busy: add the energy to the slot with the largest remaining budget
+        let mut best: i32 = 0
+        for l in 0 to MAXLOAD {
+            if m.ld[l * L_COUNT + L_E] > m.ld[best * L_COUNT + L_E] {
+                best = l
+            }
+        }
+        m.ld[best * L_COUNT + L_E] = m.ld[best * L_COUNT + L_E] + e
+        return e
+    }
+    let nl: f64 = sqrt(nx * nx + ny * ny + nz * nz)
+    let o: i32 = slot * L_COUNT
+    m.ld[o + L_STATE] = 1.0
+    m.ld[o + L_NX] = 0.0 - nx / nl
+    m.ld[o + L_NY] = 0.0 - ny / nl
+    m.ld[o + L_NZ] = 0.0 - nz / nl
+    m.ld[o + L_E] = e
+    m.ld[o + L_W] = 0.0
+    m.ld[o + L_TGT] = 0.0
+    m.ld[o + L_DEPTH] = 0.0
+    m.ld[o + L_VIND] = dClamp(speed, 1.0, 10.0)
+    m.ld[o + L_STALL] = 0.0
+    m.ld[o + L_FORCE] = 0.0
+    # footprint, current node positions
+    let xs: ptr<f64> = sbPosX()
+    let ys: ptr<f64> = sbPosY()
+    let zs: ptr<f64> = sbPosZ()
+    let mut rad: f64 = radius
+    let io: i32 = slot * (FOOT + 1)
+    let mut cnt: i32 = 0
+    let mut tries: i32 = 0
+    while tries < 12 {
+        cnt = 0
+        for i in 0 to m.nShell {
+            let dx: f64 = xs[i] - px
+            let dy: f64 = ys[i] - py
+            let dz: f64 = zs[i] - pz
+            if dx * dx + dy * dy + dz * dz <= rad * rad and cnt < FOOT {
+                m.ldI[io + 1 + cnt] = i
+                cnt = cnt + 1
+            }
+        }
+        if cnt >= 1 {
+            tries = 100
+        } else {
+            rad = rad * 1.5
+            tries = tries + 1
+        }
+    }
+    if cnt == 0 {
+        # nothing near: take the nearest node
+        let mut bi: i32 = 0
+        let mut bd: f64 = 1.0e30
+        for i in 0 to m.nShell {
+            let dx: f64 = xs[i] - px
+            let dy: f64 = ys[i] - py
+            let dz: f64 = zs[i] - pz
+            let d: f64 = dx * dx + dy * dy + dz * dz
+            if d < bd {
+                bd = d
+                bi = i
+            }
+        }
+        m.ldI[io + 1] = bi
+        cnt = 1
+    }
+    m.ldI[io] = cnt
+    # Gaussian weights, normalised, and the start positions of the footprint nodes
+    let sg: f64 = rad / 2.0
+    let mut sw: f64 = 0.0
+    let wo: i32 = slot * FOOT * 4
+    for k in 0 to cnt {
+        let i: i32 = m.ldI[io + 1 + k]
+        let dx: f64 = xs[i] - px
+        let dy: f64 = ys[i] - py
+        let dz: f64 = zs[i] - pz
+        let w: f64 = exp(0.0 - (dx * dx + dy * dy + dz * dz) / (2.0 * sg * sg))
+        m.lw[wo + k * 4] = w
+        m.lw[wo + k * 4 + 1] = xs[i]
+        m.lw[wo + k * 4 + 2] = ys[i]
+        m.lw[wo + k * 4 + 3] = zs[i]
+        sw = sw + w
+    }
+    for k in 0 to cnt {
+        m.lw[wo + k * 4] = m.lw[wo + k * 4] / sw
+    }
+    m.st[S_ACTIVE] = 1.0
+    return e
+}
+
+
+# ---- stepping -------------------------------------------------------------------------------
+
+# One collider against a node at world position (wx, wy, wz). Writes the contact normal and penetration to out
+# (nx, ny, nz, pen) and returns true on contact.
+function dCollide(m: DefModel, c: i32, wx: f64, wy: f64, wz: f64, r: f64, out: ptr<f64>) -> bool {
+    let o: i32 = c * 12
+    let kind: i32 = m.col[o] as i32
+    if kind == 0 {
+        let nx: f64 = m.col[o + 1]
+        let ny: f64 = m.col[o + 2]
+        let nz: f64 = m.col[o + 3]
+        let pen: f64 = (wx * nx + wy * ny + wz * nz) - m.col[o + 4] + r
+        if pen > 0.0 {
+            out[0] = 0.0 - nx
+            out[1] = 0.0 - ny
+            out[2] = 0.0 - nz
+            out[3] = pen
+            return true
+        }
+        return false
+    }
+    if kind == 1 {
+        let dx: f64 = wx - m.col[o + 1]
+        let dz: f64 = wz - m.col[o + 2]
+        let rho: f64 = sqrt(dx * dx + dz * dz)
+        let pen: f64 = m.col[o + 3] + r - rho
+        if pen > 0.0 and wy < m.col[o + 4] and rho > 1.0e-9 {
+            # the node is pushed out of the trunk, the normal on the node points away from the axis
+            out[0] = dx / rho
+            out[1] = 0.0
+            out[2] = dz / rho
+            out[3] = pen
+            return true
+        }
+        return false
+    }
+    # box: transform into the box frame, push out through the nearest face
+    let yaw: f64 = m.col[o + 7]
+    let cy: f64 = cos(yaw)
+    let sy: f64 = sin(yaw)
+    let dx: f64 = wx - m.col[o + 1]
+    let dy: f64 = wy - m.col[o + 2]
+    let dz: f64 = wz - m.col[o + 3]
+    let lx: f64 = cy * dx - sy * dz
+    let lz: f64 = sy * dx + cy * dz
+    let px: f64 = m.col[o + 4] + r - dAbs(lx)
+    let py: f64 = m.col[o + 5] + r - dAbs(dy)
+    let pz: f64 = m.col[o + 6] + r - dAbs(lz)
+    if px > 0.0 and py > 0.0 and pz > 0.0 {
+        let mut ax: f64 = 0.0
+        let mut ay: f64 = 0.0
+        let mut az: f64 = 0.0
+        let mut pen: f64 = px
+        if px <= py and px <= pz {
+            if lx > 0.0 { ax = 1.0 } else { ax = -1.0 }
+        } elif py <= pz {
+            pen = py
+            if dy > 0.0 { ay = 1.0 } else { ay = -1.0 }
+        } else {
+            pen = pz
+            if lz > 0.0 { az = 1.0 } else { az = -1.0 }
+        }
+        # back to the world frame: (lx, lz) = (cy dx - sy dz, sy dx + cy dz), so dx = cy lx + sy lz, dz = -sy lx + cy lz
+        out[0] = cy * ax + sy * az
+        out[1] = ay
+        out[2] = 0.0 - sy * ax + cy * az
+        out[3] = pen
+        return true
+    }
+    return false
+}
+
+# Collider forces on the nodes, added to ex (body axes). Returns the number of nodes in contact.
+function dColliderForces(m: DefModel, ex: ptr<f64>) -> i32 {
+    let nc: i32 = m.st[S_NCOL] as i32
+    if nc == 0 {
+        return 0
+    }
+    let xs: ptr<f64> = sbPosX()
+    let ys: ptr<f64> = sbPosY()
+    let zs: ptr<f64> = sbPosZ()
+    let vxs: ptr<f64> = sbVelX()
+    let vys: ptr<f64> = sbVelY()
+    let vzs: ptr<f64> = sbVelZ()
+    let ms: ptr<f64> = sbMassArr()
+    let r: ptr<f64> = &m.st[S_ROT]
+    let out: ptr<f64> = &m.st[S_EIN + 4]
+    let mut touching: i32 = 0
+    let mut total: f64 = 0.0
+    for i in 0 to m.nShell {
+        let bx: f64 = xs[i]
+        let by: f64 = ys[i]
+        let bz: f64 = zs[i]
+        let rx: f64 = r[0] * bx + r[1] * by + r[2] * bz
+        let ry: f64 = r[3] * bx + r[4] * by + r[5] * bz
+        let rz: f64 = r[6] * bx + r[7] * by + r[8] * bz
+        let wx: f64 = m.st[S_PX] + rx
+        let wy: f64 = m.st[S_PX + 1] + ry
+        let wz: f64 = m.st[S_PX + 2] + rz
+        for c in 0 to nc {
+            if dCollide(m, c, wx, wy, wz, 0.01, out) {
+                touching = touching + 1
+                # world velocity of the node: chassis + omega x r + R u'
+                let ux: f64 = vxs[i]
+                let uy: f64 = vys[i]
+                let uz: f64 = vzs[i]
+                let vx: f64 = m.st[S_VX] + (m.st[S_OX + 1] * rz - m.st[S_OX + 2] * ry) + r[0] * ux + r[1] * uy + r[2] * uz
+                let vy: f64 = m.st[S_VX + 1] + (m.st[S_OX + 2] * rx - m.st[S_OX] * rz) + r[3] * ux + r[4] * uy + r[5] * uz
+                let vz: f64 = m.st[S_VX + 2] + (m.st[S_OX] * ry - m.st[S_OX + 1] * rx) + r[6] * ux + r[7] * uy + r[8] * uz
+                let vn: f64 = vx * out[0] + vy * out[1] + vz * out[2]
+                let cd: f64 = 2.0 * m.par.contactZeta * sqrt(m.par.contactK * ms[i])
+                let mut fn: f64 = m.par.contactK * out[3] - cd * vn
+                if fn < 0.0 {
+                    fn = 0.0
+                }
+                # Coulomb friction, smoothed over 0.05 m/s
+                let tx: f64 = vx - vn * out[0]
+                let ty: f64 = vy - vn * out[1]
+                let tz: f64 = vz - vn * out[2]
+                let vt: f64 = sqrt(tx * tx + ty * ty + tz * tz)
+                let mut fx: f64 = fn * out[0]
+                let mut fy: f64 = fn * out[1]
+                let mut fz: f64 = fn * out[2]
+                if vt > 1.0e-9 {
+                    let ft: f64 = m.par.contactMu * fn * dMin(1.0, vt / 0.05) / vt
+                    fx = fx - ft * tx
+                    fy = fy - ft * ty
+                    fz = fz - ft * tz
+                }
+                # world force to body axes: R^T f
+                ex[i * 3] = ex[i * 3] + r[0] * fx + r[3] * fy + r[6] * fz
+                ex[i * 3 + 1] = ex[i * 3 + 1] + r[1] * fx + r[4] * fy + r[7] * fz
+                ex[i * 3 + 2] = ex[i * 3 + 2] + r[2] * fx + r[5] * fy + r[8] * fz
+                total = total + fn
+            }
+        }
+    }
+    m.st[S_CONTACT] = total
+    if total > m.st[S_PEAKF] {
+        m.st[S_PEAKF] = total
+    }
+    return touching
+}
+
+# One substep of dt seconds.
+function dSubstep(m: DefModel, dt: f64) -> void {
+    let nn: i32 = m.nNodes
+    let ex: ptr<f64> = m.ex
+    for i in 0 to nn * 3 {
+        ex[i] = 0.0
+    }
+    sbSetGravity(m.st[S_GX], m.st[S_GY], m.st[S_GZ])
+    let xs: ptr<f64> = sbPosX()
+    let ys: ptr<f64> = sbPosY()
+    let zs: ptr<f64> = sbPosZ()
+    let vxs: ptr<f64> = sbVelX()
+    let vys: ptr<f64> = sbVelY()
+    let vzs: ptr<f64> = sbVelZ()
+    let ms: ptr<f64> = sbMassArr()
+    let fixedFrom: i32 = m.nShell
+    # anchors: elastic and perfectly plastic in the three-dimensional offset from the rest position plus the set
+    let mut wp: f64 = 0.0
+    for i in 0 to nn {
+        let mut free: bool = true
+        if i >= fixedFrom {
+            if (m.zoneMask[i] & 3) == 0 {
+                free = false
+            }
+        }
+        if free {
+            let ka: f64 = m.anchorK[i]
+            let sx0: f64 = m.anchorS[i * 3]
+            let sy0: f64 = m.anchorS[i * 3 + 1]
+            let sz0: f64 = m.anchorS[i * 3 + 2]
+            # work hardening: the yield force grows with the permanent offset (per metre, anchorHardening)
+            let fy: f64 = m.anchorFy[i] * (1.0 + m.par.anchorHardening * sqrt(sx0 * sx0 + sy0 * sy0 + sz0 * sz0))
+            let ex0: f64 = xs[i] - m.x0[i * 3] - m.anchorS[i * 3]
+            let ey0: f64 = ys[i] - m.x0[i * 3 + 1] - m.anchorS[i * 3 + 1]
+            let ez0: f64 = zs[i] - m.x0[i * 3 + 2] - m.anchorS[i * 3 + 2]
+            let mag: f64 = sqrt(ex0 * ex0 + ey0 * ey0 + ez0 * ez0)
+            let mut fx: f64 = 0.0 - ka * ex0
+            let mut fyy: f64 = 0.0 - ka * ey0
+            let mut fz: f64 = 0.0 - ka * ez0
+            if ka * mag > fy {
+                let dl: f64 = mag - fy / ka
+                let ux: f64 = ex0 / mag
+                let uy: f64 = ey0 / mag
+                let uz: f64 = ez0 / mag
+                m.anchorS[i * 3] = m.anchorS[i * 3] + ux * dl
+                m.anchorS[i * 3 + 1] = m.anchorS[i * 3 + 1] + uy * dl
+                m.anchorS[i * 3 + 2] = m.anchorS[i * 3 + 2] + uz * dl
+                wp = wp + fy * dl
+                fx = 0.0 - fy * ux
+                fyy = 0.0 - fy * uy
+                fz = 0.0 - fy * uz
+            }
+            let cd: f64 = 2.0 * 0.5 * sqrt(ka * ms[i])
+            fx = fx - cd * vxs[i]
+            fyy = fyy - cd * vys[i]
+            fz = fz - cd * vzs[i]
+            ex[i * 3] = fx
+            ex[i * 3 + 1] = fyy
+            ex[i * 3 + 2] = fz
+        }
+    }
+    m.st[S_APLASTIC] = m.st[S_APLASTIC] + wp
+    # the anchor force on the chassis is the opposite of what was just stored, saved for defReaction
+    let mut ax: f64 = 0.0
+    let mut ay: f64 = 0.0
+    let mut az: f64 = 0.0
+    let mut tx: f64 = 0.0
+    let mut ty: f64 = 0.0
+    let mut tz: f64 = 0.0
+    for i in 0 to nn {
+        let fx: f64 = ex[i * 3]
+        let fy: f64 = ex[i * 3 + 1]
+        let fz: f64 = ex[i * 3 + 2]
+        ax = ax - fx
+        ay = ay - fy
+        az = az - fz
+        tx = tx - (ys[i] * fz - zs[i] * fy)
+        ty = ty - (zs[i] * fx - xs[i] * fz)
+        tz = tz - (xs[i] * fy - ys[i] * fx)
+    }
+    # impact loads
+    for l in 0 to MAXLOAD {
+        let o: i32 = l * L_COUNT
+        if m.ld[o + L_STATE] > 0.5 {
+            let nx: f64 = m.ld[o + L_NX]
+            let ny: f64 = m.ld[o + L_NY]
+            let nz: f64 = m.ld[o + L_NZ]
+            let cnt: i32 = m.ldI[l * (FOOT + 1)]
+            let wo: i32 = l * FOOT * 4
+            let mut depth: f64 = 0.0
+            for k in 0 to cnt {
+                let i: i32 = m.ldI[l * (FOOT + 1) + 1 + k]
+                depth = depth + m.lw[wo + k * 4] * ((xs[i] - m.lw[wo + k * 4 + 1]) * nx + (ys[i] - m.lw[wo + k * 4 + 2]) * ny + (zs[i] - m.lw[wo + k * 4 + 3]) * nz)
+            }
+            m.ld[o + L_DEPTH] = depth
+            m.ld[o + L_TGT] = m.ld[o + L_TGT] + m.ld[o + L_VIND] * dt
+            let f: f64 = dClamp(m.par.loadStiff * (m.ld[o + L_TGT] - depth), 0.0, m.par.loadForceCap)
+            m.ld[o + L_FORCE] = f
+            for k in 0 to cnt {
+                let i: i32 = m.ldI[l * (FOOT + 1) + 1 + k]
+                let w: f64 = m.lw[wo + k * 4] * f
+                ex[i * 3] = ex[i * 3] + w * nx
+                ex[i * 3 + 1] = ex[i * 3 + 1] + w * ny
+                ex[i * 3 + 2] = ex[i * 3 + 2] + w * nz
+            }
+        }
+    }
+    let touching: i32 = dColliderForces(m, ex)
+    if touching > 0 {
+        m.st[S_QUIET] = 0.0
+    }
+    for i in 0 to nn {
+        sbSetExternalForce(i, ex[i * 3], ex[i * 3 + 1], ex[i * 3 + 2])
+    }
+    sbSetStep(dt)
+    sbStep()
+    m.st[S_STEPS] = m.st[S_STEPS] + 1.0
+    m.st[S_TIME] = m.st[S_TIME] + dt
+    # reaction on the chassis: the force of the beams on the fixed nodes (minus the pseudo force of their own mass)
+    let fxs: ptr<f64> = sbForceX()
+    let fys: ptr<f64> = sbForceY()
+    let fzs: ptr<f64> = sbForceZ()
+    for i in m.nShell to nn {
+        if (m.zoneMask[i] & 3) == 0 {
+            let fx: f64 = fxs[i] - ms[i] * m.st[S_GX]
+            let fy: f64 = fys[i] - ms[i] * m.st[S_GY]
+            let fz: f64 = fzs[i] - ms[i] * m.st[S_GZ]
+            ax = ax + fx
+            ay = ay + fy
+            az = az + fz
+            tx = tx + (ys[i] * fz - zs[i] * fy)
+            ty = ty + (zs[i] * fx - xs[i] * fz)
+            tz = tz + (xs[i] * fy - ys[i] * fx)
+        }
+    }
+    m.st[S_RX] = ax
+    m.st[S_RX + 1] = ay
+    m.st[S_RX + 2] = az
+    m.st[S_TX] = tx
+    m.st[S_TX + 1] = ty
+    m.st[S_TX + 2] = tz
+    # load bookkeeping after the step: work and release
+    for l in 0 to MAXLOAD {
+        let o: i32 = l * L_COUNT
+        if m.ld[o + L_STATE] > 0.5 {
+            let nx: f64 = m.ld[o + L_NX]
+            let ny: f64 = m.ld[o + L_NY]
+            let nz: f64 = m.ld[o + L_NZ]
+            let cnt: i32 = m.ldI[l * (FOOT + 1)]
+            let wo: i32 = l * FOOT * 4
+            let mut depth: f64 = 0.0
+            for k in 0 to cnt {
+                let i: i32 = m.ldI[l * (FOOT + 1) + 1 + k]
+                depth = depth + m.lw[wo + k * 4] * ((xs[i] - m.lw[wo + k * 4 + 1]) * nx + (ys[i] - m.lw[wo + k * 4 + 2]) * ny + (zs[i] - m.lw[wo + k * 4 + 3]) * nz)
+            }
+            let dd: f64 = depth - m.ld[o + L_DEPTH]
+            m.ld[o + L_W] = m.ld[o + L_W] + m.ld[o + L_FORCE] * dd
+            m.ld[o + L_DEPTH] = depth
+            if dd < 1.0e-6 and m.ld[o + L_FORCE] > 0.95 * m.par.loadForceCap {
+                m.ld[o + L_STALL] = m.ld[o + L_STALL] + 1.0
+            }
+            if m.ld[o + L_W] >= m.ld[o + L_E] or m.ld[o + L_STALL] > 200.0 or m.ld[o + L_TGT] > 2.0 {
+                m.ld[o + L_STATE] = 0.0
+                m.st[S_ECAP] = m.st[S_ECAP] + m.ld[o + L_W]
+                m.st[46] = m.ld[o + L_DEPTH]
+                m.st[47] = m.ld[o + L_W]
+            }
+        }
+    }
+}
+
+# Largest node speed in body axes.
+export function defMaxSpeed(m: DefModel) -> f64 {
+    let vxs: ptr<f64> = sbVelX()
+    let vys: ptr<f64> = sbVelY()
+    let vzs: ptr<f64> = sbVelZ()
+    let mut mx: f64 = 0.0
+    for i in 0 to m.nNodes {
+        mx = dMax(mx, vxs[i] * vxs[i] + vys[i] * vys[i] + vzs[i] * vzs[i])
+    }
+    return sqrt(mx)
+}
+
+function dAnyLoad(m: DefModel) -> bool {
+    for l in 0 to MAXLOAD {
+        if m.ld[l * L_COUNT + L_STATE] > 0.5 {
+            return true
+        }
+    }
+    return false
+}
+
+# Keeps the shell stepping every call, also at rest (used by the drive test).
+export function defSetAlways(m: DefModel, on: bool) -> void {
+    if on {
+        m.st[S_QUIET + 1] = 1.0
+    } else {
+        m.st[S_QUIET + 1] = 0.0
+    }
+}
+
+# Advances the shell by dt seconds in substeps no longer than dtMax. Sleeps when nothing loads it and it is still.
+export function defStep(m: DefModel, dt: f64) -> void {
+    let always: bool = m.st[S_QUIET + 1] > 0.5
+    let load: bool = dAnyLoad(m)
+    if !always and !load and m.st[S_QUIET] > 0.05 {
+        # asleep: wake only if a collider touches a node
+        if m.st[S_NCOL] < 0.5 {
+            return
+        }
+        if dColliderCount(m) == 0 {
+            m.st[S_CONTACT] = 0.0
+            return
+        }
+    }
+    let mut n: i32 = ceil(dt / m.par.dtMax) as i32
+    if n < 1 {
+        n = 1
+    }
+    let sub: f64 = dt / (n as f64)
+    m.dtSub = sub
+    for k in 0 to n {
+        dSubstep(m, sub)
+    }
+    if !dAnyLoad(m) and m.st[S_NCOL] < 0.5 or m.st[S_CONTACT] <= 0.0 {
+        if defMaxSpeed(m) < 2.0e-3 and !dAnyLoad(m) {
+            m.st[S_QUIET] = m.st[S_QUIET] + dt
+        } else {
+            m.st[S_QUIET] = 0.0
+        }
+    }
+    defUpdateDamage(m)
+}
+
+# Number of nodes in contact with a collider at the current pose.
+function dColliderCount(m: DefModel) -> i32 {
+    let nc: i32 = m.st[S_NCOL] as i32
+    let xs: ptr<f64> = sbPosX()
+    let ys: ptr<f64> = sbPosY()
+    let zs: ptr<f64> = sbPosZ()
+    let r: ptr<f64> = &m.st[S_ROT]
+    let out: ptr<f64> = &m.st[S_EIN + 4]
+    let mut n: i32 = 0
+    for i in 0 to m.nShell {
+        let rx: f64 = r[0] * xs[i] + r[1] * ys[i] + r[2] * zs[i]
+        let ry: f64 = r[3] * xs[i] + r[4] * ys[i] + r[5] * zs[i]
+        let rz: f64 = r[6] * xs[i] + r[7] * ys[i] + r[8] * zs[i]
+        for c in 0 to nc {
+            if dCollide(m, c, m.st[S_PX] + rx, m.st[S_PX + 1] + ry, m.st[S_PX + 2] + rz, 0.01, out) {
+                n = n + 1
+            }
+        }
+    }
+    return n
+}
+
+# ---- results ------------------------------------------------------------------------------
+
+# Force and torque that the shell exerts on the chassis, body axes (about the body origin), from the last substep.
+export function defReaction(m: DefModel, out: ptr<f64>) -> void {
+    for i in 0 to 3 {
+        out[i] = m.st[S_RX + i]
+        out[3 + i] = m.st[S_TX + i]
+    }
+}
+
+# Total plastic work of the shell in J: beams plus anchors. This is the crush energy ledger.
+export function defCrushEnergy(m: DefModel) -> f64 {
+    return sbPlasticEnergy() + m.st[S_APLASTIC]
+}
+
+# Plastic work of the beams only, and of the anchors only.
+export function defCrushEnergyBeams(m: DefModel) -> f64 {
+    return sbPlasticEnergy()
+}
+
+export function defCrushEnergyAnchors(m: DefModel) -> f64 {
+    return m.st[S_APLASTIC]
+}
+
+# Energy of the impulse deposits that the shell was asked to take (J), and the work done on it so far.
+export function defImpactBudget(m: DefModel) -> f64 {
+    return m.st[S_EIN]
+}
+
+# Restitution for the rigid contact after crush: e0 reduced by the share of the incoming energy the shell
+# took in plastic work, e = e0 sqrt(1 - Wp / E). With Wp = E the contact is fully plastic.
+export function defRestitution(m: DefModel, e0: f64, energyIn: f64) -> f64 {
+    if energyIn <= 0.0 {
+        return e0
+    }
+    return e0 * sqrt(dMax(0.0, 1.0 - dMin(1.0, defCrushEnergy(m) / energyIn)))
+}
+
+# Mass of shell nodes with no beam left (hanging off, lost), kg.
+export function defMassLost(m: DefModel) -> f64 {
+    let alive: ptr<i32> = calloc(m.nNodes as i64, 4) as ptr<i32>
+    let nb: i32 = sbBeamCount()
+    for b in 0 to nb {
+        if !sbBeamBroken(b) {
+            alive[sbBeamN1()[b]] = 1
+            alive[sbBeamN2()[b]] = 1
+        }
+    }
+    let mut lost: f64 = 0.0
+    for i in 0 to m.nShell {
+        if alive[i] == 0 {
+            lost = lost + sbMassArr()[i]
+        }
+    }
+    free(alive as ptr<void>)
+    return lost
+}
+
+# Change of the yaw inertia of the shell mass, kg m^2: sum of m (x^2 + z^2) now minus at rest.
+export function defYawInertiaDelta(m: DefModel) -> f64 {
+    let mut d: f64 = 0.0
+    for i in 0 to m.nShell {
+        let x: f64 = sbPosX()[i]
+        let z: f64 = sbPosZ()[i]
+        d = d + sbMassArr()[i] * ((x * x + z * z) - (m.x0[i * 3] * m.x0[i * 3] + m.x0[i * 3 + 2] * m.x0[i * 3 + 2]))
+    }
+    return d
+}
+
+# Recomputes the damage value of each node (0 to 1) and the damage percent of the five zones.
+# Node damage is the larger of the plastic strain of its most shortened or stretched beam divided by 0.3 and the
+# permanent anchor offset divided by 0.2 m. Zone damage is 100 times the mean node damage of the zone.
+export function defUpdateDamage(m: DefModel) -> void {
+    let nn: i32 = m.nNodes
+    for i in 0 to nn {
+        m.damage[i] = 0.0
+    }
+    let nb: i32 = sbBeamCount()
+    let l0: ptr<f64> = sbBeamRest()
+    let l00: ptr<f64> = sbBeamRest0()
+    for b in 0 to nb {
+        let a: i32 = sbBeamN1()[b]
+        let c: i32 = sbBeamN2()[b]
+        let mut s: f64 = 0.0
+        if sbBeamBroken(b) {
+            s = 1.0
+        } elif l00[b] > 0.0 {
+            s = dAbs(l00[b] - l0[b]) / l00[b] / 0.3
+        }
+        if s > m.damage[a] { m.damage[a] = s }
+        if s > m.damage[c] { m.damage[c] = s }
+    }
+    for i in 0 to nn {
+        let sx: f64 = m.anchorS[i * 3]
+        let sy: f64 = m.anchorS[i * 3 + 1]
+        let sz: f64 = m.anchorS[i * 3 + 2]
+        let a: f64 = sqrt(sx * sx + sy * sy + sz * sz) / 0.2
+        m.damage[i] = dClamp(dMax(m.damage[i], a), 0.0, 1.0)
+    }
+    for z in 0 to 5 {
+        m.zoneDamage[z] = 0.0
+    }
+    for i in 0 to m.nShell {
+        for z in 0 to 5 {
+            if (m.zoneMask[i] & (1 << z)) != 0 {
+                m.zoneDamage[z] = m.zoneDamage[z] + m.damage[i]
+            }
+        }
+    }
+    for z in 0 to 5 {
+        if m.zoneCount[z] > 0 {
+            m.zoneDamage[z] = 100.0 * m.zoneDamage[z] / (m.zoneCount[z] as f64)
+        }
+    }
+}
+
+# Damage percent of a zone (DEF_ZONE_*): front, rear, left, right, roof.
+export function defZoneDamage(m: DefModel, zone: i32) -> f64 {
+    return m.zoneDamage[zone]
+}
+
+# Overall damage percent: the mean node damage of the shell times 100.
+export function defTotalDamage(m: DefModel) -> f64 {
+    let mut s: f64 = 0.0
+    for i in 0 to m.nShell {
+        s = s + m.damage[i]
+    }
+    return 100.0 * s / (m.nShell as f64)
+}
+
+# Displacement of shell node i from its rest position, body axes.
+export function defDisplacement(m: DefModel, i: i32, out: ptr<f64>) -> void {
+    out[0] = sbPosX()[i] - m.x0[i * 3]
+    out[1] = sbPosY()[i] - m.x0[i * 3 + 1]
+    out[2] = sbPosZ()[i] - m.x0[i * 3 + 2]
+}
+
+export function defNodeCount(m: DefModel) -> i32 {
+    return m.nNodes
+}

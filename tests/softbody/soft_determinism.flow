@@ -1,0 +1,71 @@
+# The result of a step does not depend on the number of threads.
+#
+# A lattice block drops onto a heightfield and a second block hits it (node-triangle contact),
+# for 0.3 s. The run is repeated with 1, 2, 3, 4, 7 and 14 threads. Positions and velocities
+# are compared bit for bit with the single thread run. Pass when every value is identical.
+
+import softbody.sbworld { sbInit, sbFinalize, sbStep, sbStartLeapfrog, sbSetGravity, sbSetStep, sbSetContact, sbSetPlane, sbSetGroup, sbSetGroupVelocity, sbNodeCount, sbPosX, sbPosY, sbPosZ, sbVelX, sbVelY, sbVelZ, sbSetThreads, sbShutdown, sbSetBroadphaseCell, sbSetAero, sbSetWind }
+import softbody.sbshapes { sbsBlock }
+
+extern {
+    function calloc(n: i64, size: i64) -> ptr<void>
+    function printf(fmt: string, ...) -> i32
+}
+
+function run(threads: i32, snap: ptr<f64>) -> void {
+    sbInit(200, 3000, 800, threads)
+    sbSetGravity(0.0, -9.81, 0.0)
+    sbSetStep(0.0005)
+    sbSetContact(1.0e5, 0.2, 0.0)
+    sbSetPlane(0.0, 1.0, 0.0, 0.0, 0.8)
+    sbSetBroadphaseCell(0.4)
+    sbSetAero(1.2, 0.8, 0.3, 0.01)
+    sbSetWind(2.0, 0.0, 1.0)
+    sbSetGroup(0)
+    let a: i32 = sbsBlock(4, 3, 4, 0.2, 0.0, 0.03, 0.0, 20.0, 5.0e4, 2.0e4, 20.0, 0.03)
+    sbSetGroup(1)
+    let b: i32 = sbsBlock(3, 3, 3, 0.2, 0.3, 0.9, 0.1, 10.0, 5.0e4, 2.0e4, 20.0, 0.03)
+    sbFinalize()
+    sbSetGroupVelocity(1, -0.5, -4.0, 0.3)
+    sbStartLeapfrog()
+    for s in 0 to 600 {
+        sbStep()
+    }
+    let n: i32 = sbNodeCount()
+    for i in 0 to n {
+        snap[i * 6 + 0] = sbPosX()[i]
+        snap[i * 6 + 1] = sbPosY()[i]
+        snap[i * 6 + 2] = sbPosZ()[i]
+        snap[i * 6 + 3] = sbVelX()[i]
+        snap[i * 6 + 4] = sbVelY()[i]
+        snap[i * 6 + 5] = sbVelZ()[i]
+    }
+    sbShutdown()
+}
+
+function main() -> i32 {
+    let ref: ptr<f64> = calloc(2000, 8) as ptr<f64>
+    let cur: ptr<f64> = calloc(2000, 8) as ptr<f64>
+    run(1, ref)
+    let ts: array<i32, 5> = [2, 3, 4, 7, 14]
+    let mut ok: bool = true
+    for q in 0 to 5 {
+        run(ts[q], cur)
+        let mut diff: i32 = 0
+        for i in 0 to 75 * 6 {
+            if cur[i] != ref[i] {
+                diff = diff + 1
+            }
+        }
+        printf("determinism: %d threads, %d values differ from the 1 thread run\n", ts[q], diff)
+        if diff != 0 {
+            ok = false
+        }
+    }
+    if ok {
+        println("PASS soft_determinism")
+        return 0
+    }
+    println("FAIL soft_determinism")
+    return 1
+}

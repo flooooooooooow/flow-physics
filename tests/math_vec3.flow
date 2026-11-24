@@ -1,0 +1,85 @@
+import physics.testkit { tk_check, tk_near, tk_finish, tk_seed, tk_rand_range }
+import physics.math.vec3 { Vec3, vec3, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_length, vec3_normalize, vec3_madd, vec3_lerp, vec3_reflect, vec3_perp, vec3_reject, vec3_get, vec3_set, vec3_zero }
+
+function rand_vec() -> Vec3 {
+    return vec3(tk_rand_range(-5.0, 5.0), tk_rand_range(-5.0, 5.0), tk_rand_range(-5.0, 5.0))
+}
+
+function main() -> i32 {
+    tk_seed(7)
+    # Closed forms.
+    let a: Vec3 = vec3(1.0, 2.0, 3.0)
+    let b: Vec3 = vec3(-4.0, 5.0, 6.0)
+    tk_near("dot", vec3_dot(a, b), 24.0, 1e-15)
+    let c: Vec3 = vec3_cross(a, b)
+    tk_near("cross x", c.x, -3.0, 1e-15)
+    tk_near("cross y", c.y, -18.0, 1e-15)
+    tk_near("cross z", c.z, 13.0, 1e-15)
+    tk_near("length 3-4-12", vec3_length(vec3(3.0, 4.0, 12.0)), 13.0, 1e-14)
+    let s: Vec3 = a |> vec3_add(b) |> vec3_scale(0.5)
+    tk_near("pipeline x", s.x, -1.5, 1e-15)
+    tk_near("pipeline z", s.z, 4.5, 1e-15)
+    tk_near("madd", vec3_madd(a, b, 2.0).y, 12.0, 1e-15)
+    tk_near("lerp", vec3_lerp(a, b, 0.25).x, 0.75 * 1.0 + 0.25 * -4.0, 1e-15)
+    tk_near("get", vec3_get(a, 2), 3.0, 0.0)
+    tk_near("set", vec3_set(a, 1, 9.0).y, 9.0, 0.0)
+    tk_near("normalize zero", vec3_length(vec3_normalize(vec3_zero())), 0.0, 0.0)
+
+    # Invariants over random vectors.
+    let mut worst_unit: f64 = 0.0
+    let mut worst_perp: f64 = 0.0
+    let mut worst_cross: f64 = 0.0
+    let mut worst_lagrange: f64 = 0.0
+    let mut worst_reflect: f64 = 0.0
+    let mut worst_triple: f64 = 0.0
+    for i in 0 to 500 {
+        let u: Vec3 = rand_vec()
+        let v: Vec3 = rand_vec()
+        let n: Vec3 = vec3_normalize(u)
+        let e1: f64 = vec3_length(n) - 1.0
+        if e1 * e1 > worst_unit {
+            worst_unit = e1 * e1
+        }
+        let p: Vec3 = vec3_perp(n)
+        let e2: f64 = vec3_dot(p, n)
+        if e2 * e2 > worst_perp {
+            worst_perp = e2 * e2
+        }
+        let e2b: f64 = vec3_length(p) - 1.0
+        if e2b * e2b > worst_perp {
+            worst_perp = e2b * e2b
+        }
+        # cross is perpendicular to both operands
+        let w: Vec3 = vec3_cross(u, v)
+        let e3: f64 = vec3_dot(w, u) + vec3_dot(w, v)
+        if e3 * e3 > worst_cross {
+            worst_cross = e3 * e3
+        }
+        # |u x v|^2 + (u.v)^2 = |u|^2 |v|^2
+        let lhs: f64 = vec3_dot(w, w) + vec3_dot(u, v) * vec3_dot(u, v)
+        let rhs: f64 = vec3_dot(u, u) * vec3_dot(v, v)
+        let e4: f64 = (lhs - rhs) / rhs
+        if e4 * e4 > worst_lagrange {
+            worst_lagrange = e4 * e4
+        }
+        # reflection preserves length
+        let r: Vec3 = vec3_reflect(u, n)
+        let e5: f64 = vec3_length(r) - vec3_length(u)
+        if e5 * e5 > worst_reflect {
+            worst_reflect = e5 * e5
+        }
+        # reject is perpendicular to the normal
+        let rj: Vec3 = vec3_reject(u, n)
+        let e6: f64 = vec3_dot(rj, n)
+        if e6 * e6 > worst_triple {
+            worst_triple = e6 * e6
+        }
+    }
+    tk_near("unit length", worst_unit, 0.0, 1e-28)
+    tk_near("perp orthonormal", worst_perp, 0.0, 1e-28)
+    tk_near("cross orthogonal", worst_cross, 0.0, 1e-24)
+    tk_near("lagrange identity", worst_lagrange, 0.0, 1e-28)
+    tk_near("reflect length", worst_reflect, 0.0, 1e-26)
+    tk_near("reject perpendicular", worst_triple, 0.0, 1e-28)
+    return tk_finish()
+}

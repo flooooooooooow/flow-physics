@@ -1,0 +1,179 @@
+# @module physics.wheel
+# Raycast wheel helper. See docs/api-wheel.md.
+#
+# One ray per wheel runs from the chassis mount point along the suspension
+# direction. From the hit it computes the suspension length and force, the
+# ground contact, and the slip velocities a tire model needs. It does not
+# model the tire and it does not integrate the wheel spin. The caller owns
+# both and feeds the result back with wheel_apply_suspension and
+# wheel_apply_tire_force.
+
+import physics.math.scalar { maxf, minf, clampf, absf }
+import physics.math.vec3 { Vec3, vec3, vec3_zero, vec3_add, vec3_sub, vec3_scale, vec3_dot, vec3_cross, vec3_madd, vec3_normalize, vec3_neg, vec3_length }
+import physics.math.quat { Quat, quat_rotate, quat_from_axis_angle }
+import physics.math.transform { Transform, transform_apply, transform_apply_dir }
+import physics.world { World, WorldRayHit, world_raycast, world_point_velocity, world_transform, world_apply_force_at, world_friction }
+
+export struct WheelSpec {
+    chassis: i32,
+    mount: Vec3,
+    down: Vec3,
+    forward: Vec3,
+    radius: f64,
+    rest_length: f64,
+    min_length: f64,
+    max_length: f64,
+    stiffness: f64,
+    damping_compress: f64,
+    damping_rebound: f64
+}
+
+export struct WheelState {
+    contact: bool,
+    ground_body: i32,
+    point: Vec3,
+    normal: Vec3,
+    center: Vec3,
+    suspension_length: f64,
+    compression: f64,
+    compression_speed: f64,
+    normal_load: f64,
+    forward: Vec3,
+    lateral: Vec3,
+    vel_long: f64,
+    vel_lat: f64,
+    friction: f64
+}
+
+# Build a wheel. `mount`, `down` and `forward` are in chassis coordinates.
+# `down` is the direction the suspension extends (unit). `forward` is the
+# direction of travel at zero steering. Lengths are measured from the mount to
+# the wheel centre. A wheel that hangs freely extends to max_length; the bump
+# stop is min_length.
+export function wheel_spec(chassis: i32, mount: Vec3, down: Vec3, forward: Vec3, radius: f64, rest_length: f64, travel: f64, stiffness: f64, damping: f64) -> WheelSpec {
+    return WheelSpec {
+        chassis: chassis,
+        mount: mount,
+        down: vec3_normalize(down),
+        forward: vec3_normalize(forward),
+        radius: radius,
+        rest_length: rest_length,
+        min_length: rest_length - travel,
+        max_length: rest_length + travel,
+        stiffness: stiffness,
+        damping_compress: damping,
+        damping_rebound: damping
+    }
+}
+
+export function wheel_state_empty() -> WheelState {
+    return WheelState {
+        contact: false,
+        ground_body: -1,
+        point: vec3_zero(),
+        normal: vec3(0.0, 1.0, 0.0),
+        center: vec3_zero(),
+        suspension_length: 0.0,
+        compression: 0.0,
+        compression_speed: 0.0,
+        normal_load: 0.0,
+        forward: vec3(0.0, 0.0, 1.0),
+        lateral: vec3(1.0, 0.0, 0.0),
+        vel_long: 0.0,
+        vel_lat: 0.0,
+        friction: 0.0
+    }
+}
+
+# Cast the wheel ray and compute the ground contact and suspension state.
+# `steer` is the steering angle in radians about the suspension axis,
+# positive turning the wheel from forward toward lateral.
+export function wheel_update(w: ptr<World>, s: WheelSpec, steer: f64) -> WheelState {
+    let ch: Transform = world_transform(w, s.chassis)
+    let mount_w: Vec3 = transform_apply(ch, s.mount)
+    let down_w: Vec3 = transform_apply_dir(ch, s.down)
+    let up_w: Vec3 = vec3_neg(down_w)
+    let fwd0: Vec3 = transform_apply_dir(ch, s.forward)
+    let steered: Vec3 = quat_rotate(quat_from_axis_angle(up_w, steer), fwd0)
+    let reach: f64 = s.max_length + s.radius
+    let hit: WorldRayHit = world_raycast(w, mount_w, down_w, reach, s.chassis)
+    let mut st: WheelState = wheel_state_empty()
+    st.suspension_length = s.max_length
+    st.center = vec3_madd(mount_w, down_w, s.max_length)
+    st.normal = up_w
+    st.forward = steered
+    st.lateral = vec3_cross(up_w, steered)
+    if !hit.hit {
+        return st
+    }
+    let len: f64 = maxf(hit.t - s.radius, s.min_length)
+    st.contact = true
+    st.ground_body = hit.body
+    st.point = hit.point
+    st.normal = hit.normal
+    st.suspension_length = len
+    st.center = vec3_madd(mount_w, down_w, len)
+    st.compression = s.rest_length - len
+    st.friction = world_friction(w, hit.body)
+
+    # Closing speed of the mount toward the ground point along the ray.
+    let v_mount: Vec3 = world_point_velocity(w, s.chassis, mount_w)
+    let v_ground: Vec3 = world_point_velocity(w, hit.body, hit.point)
+    st.compression_speed = vec3_dot(vec3_sub(v_mount, v_ground), down_w)
+    let damp: f64 = if st.compression_speed > 0.0 { s.damping_compress } else { s.damping_rebound }
+    let force: f64 = s.stiffness * st.compression + damp * st.compression_speed
+    st.normal_load = maxf(force, 0.0)
+
+    # Ground-plane axes and the velocity of the chassis at the contact point
+    # relative to the ground there.
+    let n: Vec3 = hit.normal
+    let f_g: Vec3 = vec3_normalize(vec3_sub(steered, vec3_scale(n, vec3_dot(steered, n))))
+    let l_g: Vec3 = vec3_cross(n, f_g)
+    st.forward = f_g
+    st.lateral = l_g
+    let v_patch: Vec3 = vec3_sub(world_point_velocity(w, s.chassis, hit.point), v_ground)
+    st.vel_long = vec3_dot(v_patch, f_g)
+    st.vel_lat = vec3_dot(v_patch, l_g)
+    return st
+}
+
+# Apply the suspension force to the chassis at the mount point, along the
+# suspension axis, and the reaction to the ground body at the contact point.
+export function wheel_apply_suspension(w: ptr<World>, s: WheelSpec, st: WheelState) -> void {
+    if !st.contact or st.normal_load <= 0.0 {
+        return
+    }
+    let ch: Transform = world_transform(w, s.chassis)
+    let up_w: Vec3 = vec3_neg(transform_apply_dir(ch, s.down))
+    let f: Vec3 = vec3_scale(up_w, st.normal_load)
+    world_apply_force_at(w, s.chassis, f, transform_apply(ch, s.mount))
+    world_apply_force_at(w, st.ground_body, vec3_neg(f), st.point)
+}
+
+# Apply tire forces (N) along the wheel's forward and lateral ground axes at
+# the contact point. Equal and opposite forces go to the ground body.
+export function wheel_apply_tire_force(w: ptr<World>, s: WheelSpec, st: WheelState, f_long: f64, f_lat: f64) -> void {
+    if !st.contact {
+        return
+    }
+    let f: Vec3 = vec3_add(vec3_scale(st.forward, f_long), vec3_scale(st.lateral, f_lat))
+    world_apply_force_at(w, s.chassis, f, st.point)
+    world_apply_force_at(w, st.ground_body, vec3_neg(f), st.point)
+}
+
+# Slip velocity along the forward axis for a wheel spinning at `spin` rad/s
+# (positive when it rolls forward): the speed of the tire tread relative to
+# the ground, wheel_radius * spin - vel_long.
+export function wheel_slip_long(s: WheelSpec, st: WheelState, spin: f64) -> f64 {
+    return s.radius * spin - st.vel_long
+}
+
+# Slip ratio (spin * radius - vel_long) / max(|vel_long|, floor).
+export function wheel_slip_ratio(s: WheelSpec, st: WheelState, spin: f64, floor: f64) -> f64 {
+    return (s.radius * spin - st.vel_long) / maxf(absf(st.vel_long), floor)
+}
+
+# Slip angle in radians: atan2(lateral velocity, max(|forward velocity|, floor)).
+export function wheel_slip_angle(st: WheelState, floor: f64) -> f64 {
+    return atan2(st.vel_lat, maxf(absf(st.vel_long), floor))
+}
