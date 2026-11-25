@@ -2,7 +2,7 @@
 
 Rigid bodies with contacts and joints, a soft-body solver, shell deformation and a frame and truss solver, written in Flow.
 
-**Status.** Version 0.1.0. The rigid-body world is covered by 25 tests against closed-form results (projectile, pendulum, incline, energy and momentum). The soft-body and shell solvers are checked against their own reference formulas and have not been compared with crash test data. Not safety qualified.
+**Status.** Version 0.1.1. The rigid-body world is covered by 25 tests against closed-form results (projectile, pendulum, incline, energy and momentum). The soft-body and shell solvers are checked against their own reference formulas and have not been compared with crash test data. Not safety qualified.
 
 ## Install
 
@@ -18,7 +18,7 @@ deform = "flow_packages/flow-physics/src/deform"
 
 [dependencies]
 herbie = { git = "https://github.com/flooooooooooow/herbie", rev = "318a75c8bf43ef5b1ddb6f8830faab3439990ebd" }
-flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.0" }
+flow-physics = { git = "https://github.com/flooooooooooow/flow-physics", tag = "v0.1.1" }
 ```
 
 Then run `flow pkg install`.

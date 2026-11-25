@@ -1,8 +1,8 @@
 case,elements,free_dofs,half_bandwidth,seconds,dofs_per_second
-static beam,1000,6000,11,0.000735,8163265.31
-static beam,4000,24000,11,0.002959,8110848.26
-static beam,16000,96000,11,0.012199,7869497.5
-static beam,64000,384000,11,0.049172,7809322.38
-4 modes by subspace iteration,50,300,11,0.000774,387596.899
-4 modes by subspace iteration,100,600,11,0.001594,376411.543
-4 modes by subspace iteration,200,1200,11,0.003291,364630.811
+static beam,1000,6000,11,0.001607,3733665.21
+static beam,4000,24000,11,0.006038,3974826.1
+static beam,16000,96000,11,0.021621,4440127.65
+static beam,64000,384000,11,0.092017,4173141.92
+4 modes by subspace iteration,50,300,11,0.001655,181268.882
+4 modes by subspace iteration,100,600,11,0.003592,167037.862
+4 modes by subspace iteration,200,1200,11,0.008815,136131.594
