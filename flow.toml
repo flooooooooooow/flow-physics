@@ -1,6 +1,6 @@
 [package]
 name = "flow-physics"
-version = "0.1.2"
+version = "0.1.3"
 description = "Rigid bodies, contacts, joints, soft bodies, shell deformation and frame analysis in Flow"
 license = "MIT"
 
