@@ -4,6 +4,9 @@ version = "0.1.4"
 description = "Rigid bodies, contacts, joints, soft bodies, shell deformation and frame analysis in Flow"
 license = "MIT"
 
+[toolchain]
+flow = "2.0.0"
+
 [paths]
 physics = "src/physics"
 softbody = "src/softbody"
