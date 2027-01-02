@@ -187,7 +187,7 @@ function sblSkip() -> void {
     if c == 34 {
         let ok: bool = sblString()
     } elif c == 91 or c == 123 {
-        let close: i32 = 93
+        let mut close: i32 = 93
         if c == 123 {
             close = 125
         }
